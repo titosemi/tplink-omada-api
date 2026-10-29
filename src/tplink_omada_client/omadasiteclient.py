@@ -16,16 +16,21 @@ from .clients import (
 )
 from .definitions import (
     BandwidthControl,
+    ChannelWidth,
     Eth802Dot1X,
     LedSetting,
     LinkDuplex,
     LinkSpeed,
     NetworkTagsSetting,
     PoEMode,
+    RadioId,
 )
 from .devices import (
     OmadaAccesPointLanPortSettings,
     OmadaAccessPoint,
+    OmadaAccessPointRadioSettings,
+    OmadaApChannel,
+    OmadaApRadioChannels,
     OmadaDevice,
     OmadaFirmwareUpdate,
     OmadaGateway,
@@ -37,11 +42,11 @@ from .devices import (
     OmadaSwitchPort,
     OmadaSwitchPortDetails,
 )
-from .exceptions import (
-    InvalidDevice,
-    OmadaClientException,
-)
+from .exceptions import InvalidDevice, OmadaClientException
+from .networks import DhcpReservation, LanNetwork
 from .omadaapiconnection import OmadaApiConnection
+from .topology import OmadaTopology
+from .vlans import VlanCreate, VlanUpdate, resolve_vlan_target, validate_vlan_conflicts, validate_vlan_target
 from .vpn import _VPN_LIST_ENDPOINTS, OmadaVpnCategory, OmadaVpnPolicy
 
 
@@ -106,6 +111,21 @@ class AccessPointPortSettings:
     enable_poe: bool | None = None
     vlan_enable: bool | None = None
     vlan_id: int | None = None
+
+
+@dataclass
+class AccessPointRadioSettings:
+    """
+    Settings that can be applied to one radio of an access point
+
+    Specify the values you want to modify. The remaining values will be unaffected
+    """
+
+    radio_enabled: bool | None = None
+    channel_width: ChannelWidth | None = None
+    # The 802.11 channel number, e.g. 36. Use 0 to let the access point choose.
+    channel: int | None = None
+    tx_power: int | None = None
 
 
 @dataclass
@@ -260,6 +280,13 @@ class OmadaSiteClient:
         """Get a single device by mac."""
         # So wasteful
         return next(d for d in await self.get_devices() if d.mac == mac)
+
+    async def get_topology(self) -> OmadaTopology:
+        """Get the site's physical network topology tree, rooted at its gateway(s)."""
+
+        result = await self._api.request("get", self._api.format_url("topology", self._site_id))
+
+        return OmadaTopology(result)
 
     async def get_switches(self) -> list[OmadaSwitch]:
         """Get the list of switches on the site."""
@@ -428,6 +455,83 @@ class OmadaSiteClient:
         updated_ap = OmadaAccessPoint(result)
         # The caller probably only cares about the updated port status
         return next(p for p in updated_ap.lan_port_settings if p.port_name == port_name)
+
+    async def get_access_point_channels(self, mac_or_device: str | OmadaDevice) -> list[OmadaApRadioChannels]:
+        """Get the channels available to each radio of an access point.
+
+        The available channels depend on the hardware and on the regulatory
+        region, so they have to be read from the device.
+        """
+        mac = mac_or_device.mac if isinstance(mac_or_device, OmadaDevice) else mac_or_device
+        result = await self._api.request("get", self._api.format_url(f"eaps/{mac}/channelInfo", self._site_id))
+        return [OmadaApRadioChannels(r) for r in result.get("data", [])]
+
+    async def set_access_point_radio_settings(
+        self,
+        mac_or_device: str | OmadaDevice,
+        band: RadioId,
+        settings: AccessPointRadioSettings,
+    ) -> OmadaAccessPointRadioSettings:
+        """Update the settings of one radio on an access point.
+
+        Note that the access point takes a little while to apply the change, and
+        a DFS channel only comes into use once its radar check has completed, so
+        the radio status will not reflect the new settings immediately.
+        """
+        access_point = await self.get_access_point(mac_or_device)
+        existing = access_point.radio_settings(band)
+        if existing is None:
+            raise InvalidDevice(f"Access point {access_point.mac} has no {band.name} radio")
+
+        # The controller replaces the whole radio settings object, so start from
+        # the current values and apply only what the caller asked to change.
+        radio_payload = dict(existing.raw_data)
+
+        if settings.radio_enabled is not None:
+            radio_payload["radioEnable"] = settings.radio_enabled
+        if settings.channel_width is not None:
+            # The controller expects the channel width as a string
+            radio_payload["channelWidth"] = str(settings.channel_width.value)
+        if settings.tx_power is not None:
+            radio_payload["txPower"] = settings.tx_power
+        if settings.channel is not None:
+            if settings.channel == 0:
+                # Automatic channel selection. The frequency has to be cleared too.
+                radio_payload["channel"] = 0
+                radio_payload["freq"] = 0
+            else:
+                channel = await self._find_access_point_channel(access_point, band, settings.channel)
+                radio_payload["channel"] = channel.index
+                radio_payload["freq"] = channel.frequency
+
+        payload = {"channelLimitType": 0, band.settings_key: radio_payload}
+
+        await self._api.request(
+            "put",
+            self._api.format_url(f"eaps/{access_point.mac}/config/radios", self._site_id),
+            json=payload,
+        )
+
+        # The update response doesn't include the new settings, so read them back
+        updated_ap = await self.get_access_point(access_point.mac)
+        updated = updated_ap.radio_settings(band)
+        if updated is None:
+            raise InvalidDevice(f"Access point {access_point.mac} no longer reports a {band.name} radio")
+        return updated
+
+    async def _find_access_point_channel(self, access_point: OmadaAccessPoint, band: RadioId, channel: int) -> OmadaApChannel:
+        """Map an 802.11 channel number to the channel the controller expects."""
+        radios = await self.get_access_point_channels(access_point)
+        if band.value >= len(radios):
+            raise InvalidDevice(f"Access point {access_point.mac} has no channel list for its {band.name} radio")
+
+        available = radios[band.value].channels
+        for candidate in available:
+            if candidate.channel == channel:
+                return candidate
+
+        supported = ", ".join(str(c.channel) for c in available)
+        raise InvalidDevice(f"Channel {channel} is not available on the {band.name} radio of {access_point.mac}. Available: {supported}")
 
     def _build_base_port_payload(
         self,
@@ -763,3 +867,166 @@ class OmadaSiteClient:
         """Enable or disable a VPN policy by id. Works for every VPN type."""
         url = self._api.format_openapi_url(f"vpn/{policy_id}/status", version="v1", site=self._site_id)
         await self._api.request("patch", url, json={"status": enabled})
+
+    async def _dhcp_url(self) -> str:
+        """Return the DHCP API URL for the current controller version."""
+        return self._api.format_openapi_url("setting/service/dhcp", site=self._site_id)
+
+    async def get_lan_networks(self) -> list[LanNetwork]:
+        """Get all LAN networks for this site."""
+        url = self._api.format_url("setting/lan/networks", self._site_id)
+        return [LanNetwork(data) async for data in self._api.iterate_pages(url)]
+
+    async def preview_vlan_create(self, settings: VlanCreate) -> dict:
+        """Validate a VLAN-only create and return its payload without writing."""
+        payload = settings.payload()
+        validate_vlan_conflicts(payload, await self.get_lan_networks())
+        return payload
+
+    async def preview_vlan_update(
+        self, target: str, settings: VlanUpdate, *, by_id: bool = False
+    ) -> tuple[LanNetwork, dict]:
+        """Resolve a unique target (strict ID when by_id=True) without writing."""
+        networks = await self.get_lan_networks()
+        network = resolve_vlan_target(target, networks, by_id=by_id)
+        payload = settings.payload(network)
+        validate_vlan_conflicts(payload, networks, exclude_id=network.id)
+        return network, payload
+
+    async def preview_vlan_delete(self, target: str, *, by_id: bool = False) -> LanNetwork:
+        """Validate a VLAN-only deletion; by_id=True never falls back to names."""
+        network = resolve_vlan_target(target, await self.get_lan_networks(), by_id=by_id)
+        validate_vlan_target(network)
+        return network
+
+    @staticmethod
+    def _vlan_payload_matches(actual: object, expected: dict) -> bool:
+        """Compare writable fields, allowing absent null-valued guard fields."""
+        if not isinstance(actual, dict):
+            return False
+        for key, value in expected.items():
+            if key == "vlans":
+                try:
+                    key, value = "vlan", int(value)
+                except (TypeError, ValueError):
+                    return False
+            current = actual.get(key)
+            if isinstance(value, dict):
+                if (
+                    not isinstance(current, dict)
+                    or any(current[k] is not None for k in current.keys() - value.keys())
+                    or not OmadaSiteClient._vlan_payload_matches(current, value)
+                ):
+                    return False
+            elif current != value:
+                return False
+        return True
+
+    async def _get_vlan_readback(self, operation: str) -> list[LanNetwork]:
+        """Read after acknowledgement, retaining ambiguous-success recovery guidance."""
+        try:
+            return await self.get_lan_networks()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                f"VLAN {operation} read-back failed; write may have succeeded; "
+                "inspect controller state before retrying"
+            ) from error
+
+    def _verify_vlan_readback(
+        self, matches: list[LanNetwork], payload: dict, operation: str, networks: list[LanNetwork]
+    ) -> LanNetwork:
+        if len(matches) != 1 or not self._vlan_payload_matches(matches[0].raw_data, payload):
+            raise OmadaClientException(f"VLAN {operation} read-back failed; inspect controller state before retrying")
+        try:
+            validate_vlan_target(matches[0])
+            resolve_vlan_target(matches[0].id, networks, by_id=True)
+        except ValueError as error:
+            raise OmadaClientException(f"VLAN {operation} read-back metadata failed validation; inspect controller state") from error
+        return matches[0]
+
+    async def create_vlan(self, settings: VlanCreate) -> LanNetwork:
+        """Create one VLAN-only network and verify it; no routing/DHCP changes."""
+        payload = await self.preview_vlan_create(settings)
+        await self._api.request("post", self._api.format_url("setting/lan/vlans", self._site_id), json=payload)
+        networks = await self._get_vlan_readback("create")
+        matches = [n for n in networks if n.raw_data.get("name") == settings.name and n.vlan_id == settings.vlan_id]
+        return self._verify_vlan_readback(matches, payload, "create", networks)
+
+    async def update_vlan(self, target: str, settings: VlanUpdate, *, by_id: bool = False) -> LanNetwork:
+        """Update a VLAN-only network; use by_id=True for an already-resolved ID."""
+        network, payload = await self.preview_vlan_update(target, settings, by_id=by_id)
+        if payload["name"] == network.name and payload["vlan"] == network.vlan_id:
+            return network
+        await self._api.request("patch", self._api.format_url(f"setting/lan/networks/{network.id}", self._site_id), json=payload)
+        networks = await self._get_vlan_readback("update")
+        matches = [n for n in networks if n.raw_data.get("id") == network.id]
+        return self._verify_vlan_readback(matches, payload, "update", networks)
+
+    async def delete_vlan(self, target: str, *, by_id: bool = False) -> None:
+        """Delete and verify absence; use by_id=True for an already-resolved ID."""
+        network = await self.preview_vlan_delete(target, by_id=by_id)
+        await self._api.request("delete", self._api.format_url(f"setting/lan/networks/{network.id}", self._site_id))
+        if any(
+            not isinstance(n.raw_data.get("id"), str) or not n.id or n.id == network.id
+            for n in await self._get_vlan_readback("delete")
+        ):
+            raise OmadaClientException("VLAN delete read-back failed; inspect controller state before retrying")
+
+    async def get_dhcp_reservations(self) -> list[DhcpReservation]:
+        """Get all DHCP reservations for this site."""
+        url = await self._dhcp_url()
+        if (await self._api.get_controller_version()) >= AwesomeVersion("6.2.0.0"):
+            return [DhcpReservation(d) async for d in self._api.iterate_pages_openapi_get(url)]
+        return [DhcpReservation(d) async for d in self._api.iterate_pages(url)]
+
+    async def create_dhcp_reservation(
+        self,
+        mac: str,
+        ip: str,
+        net_id: str,
+        description: str | None = None,
+    ) -> DhcpReservation:
+        """Create a new DHCP reservation. net_id is the LAN Network ID."""
+        body: dict[str, object] = {
+            "mac": mac,
+            "ip": ip,
+            "netId": net_id,
+            "status": True,
+        }
+        if description:
+            body["description"] = description
+        result = await self._api.request(
+            "post",
+            await self._dhcp_url(),
+            json=body,
+        )
+        return DhcpReservation(result)
+
+    async def update_dhcp_reservation(
+        self,
+        mac: str,
+        ip: str | None = None,
+        description: str | None = None,
+        enabled: bool | None = None,
+    ) -> DhcpReservation:
+        """Update an existing DHCP reservation identified by MAC."""
+        body: dict[str, object] = {}
+        if ip is not None:
+            body["ip"] = ip
+        if description is not None:
+            body["description"] = description
+        if enabled is not None:
+            body["status"] = enabled
+        result = await self._api.request(
+            "patch",
+            (await self._dhcp_url()) + "/" + mac.lower(),
+            json=body,
+        )
+        return DhcpReservation(result)
+
+    async def delete_dhcp_reservation(self, mac: str) -> None:
+        """Delete an existing DHCP reservation identified by MAC."""
+        await self._api.request(
+            "delete",
+            (await self._dhcp_url()) + "/" + mac.lower(),
+        )
