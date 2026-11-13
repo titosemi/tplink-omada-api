@@ -5,12 +5,25 @@ class OmadaClientException(Exception):
     """Base for all exceptions raised by the library."""
 
 
+class AclWriteUncertain(OmadaClientException):
+    """A dispatched ACL change lacks complete authoritative saved-state verification."""
+
+    def __init__(self, preview, *, attempts: int, acknowledged: bool, observed=None):
+        self.preview = preview
+        self.attempt_count = attempts
+        self.acknowledged = acknowledged
+        self.observed = observed
+        super().__init__("ACL change may have been applied, but complete saved state was not verified; "
+                         "re-read this family before retrying. No automatic rollback or retry was attempted.")
+
+
 class RequestFailed(OmadaClientException):
     """Generic rejection of any command by the controller."""
 
-    def __init__(self, error_code: int, msg: str):
+    def __init__(self, error_code: int, msg: str, *, application_rejection: bool = False):
         self._error_code = error_code
         self._msg = msg
+        self.application_rejection = application_rejection
         super().__init__(f"Omada controller responded '{msg}' ({error_code})")
 
 

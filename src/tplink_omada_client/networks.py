@@ -1,5 +1,7 @@
 """Definitions for Omada network data objects."""
 
+from copy import deepcopy
+
 from .definitions import OmadaApiData
 
 
@@ -95,22 +97,138 @@ class LanProfile(OmadaApiData):
     # Properties defined during vlan-listing implementation
 
 
-class GatewayAcl(OmadaApiData):
+class _AclRule(OmadaApiData):
+    """Shared observed fields; preserve raw vendor data without coercing it."""
+
+    @property
+    def id(self) -> str:
+        """Stable rule ID, scoped to its family and site."""
+        return self._data["id"]
+
+    @property
+    def name(self) -> str:
+        """Rule description in the v2 API's name field."""
+        return self._data["name"]
+
+    @property
+    def family(self) -> int:
+        """Gateway0, switch1 or EAP2."""
+        return self._data["type"]
+
+    @property
+    def enabled(self) -> bool | None:
+        """Saved enabled state, if the controller reports it."""
+        return self._data.get("status")
+
+    @property
+    def index(self) -> int:
+        """Saved priority slot, not a stable identifier."""
+        return self._data["index"]
+
+    @property
+    def policy(self) -> int:
+        """Deny0 or permit1; retain unknown readable vendor values."""
+        return self._data["policy"]
+
+    @property
+    def protocols(self) -> tuple[int, ...]:
+        """Saved protocol numbers;256 is the controller's all marker."""
+        return tuple(self._data["protocols"])
+
+    @property
+    def source_type(self) -> int:
+        """Source selector discriminator, not a group resource kind."""
+        return self._data["sourceType"]
+
+    @property
+    def source_ids(self) -> tuple[str, ...]:
+        """Source references in the selector's own namespace."""
+        return tuple(self._data["sourceIds"])
+
+    @property
+    def destination_type(self) -> int:
+        """Destination selector discriminator."""
+        return self._data["destinationType"]
+
+    @property
+    def destination_ids(self) -> tuple[str, ...]:
+        """Destination references in the selector's own namespace."""
+        return tuple(self._data["destinationIds"])
+
+    @property
+    def schedule_id(self) -> str | None:
+        """Saved schedule reference, where the family/controller supports it."""
+        return self._data.get("timeRangeId")
+
+    @property
+    def syslog(self) -> bool | None:
+        """Observed log flag; its presence alone does not grant write support."""
+        return self._data.get("syslog")
+
+
+class GatewayAcl(_AclRule):
     """Gateway ACL rule."""
 
-    # Properties defined during acl-listing implementation
+    @property
+    def direction(self) -> dict | None:
+        """Saved directions including any readable vendor extensions."""
+        return deepcopy(self._data.get("direction"))
+
+    @property
+    def state_mode(self) -> int | None:
+        """Observed automatic/manual state selector, when present."""
+        return self._data.get("stateMode")
+
+    @property
+    def states(self) -> dict | None:
+        """Saved state flags without defaulting unreported conditions."""
+        return deepcopy(self._data.get("states"))
 
 
-class SwitchAcl(OmadaApiData):
+class SwitchAcl(_AclRule):
     """Switch ACL rule."""
 
-    # Properties defined during acl-listing implementation
+    @property
+    def binding_type(self) -> int | None:
+        """Saved attachment mode, including unknown readable future modes."""
+        return self._data.get("bindingType")
+
+    @property
+    def network_id(self) -> str | None:
+        """Network referenced by VLAN attachment modes."""
+        return self._data.get("networkId")
+
+    @property
+    def bridge_vlan(self) -> int | None:
+        """Selected bridge VLAN, if separately reported."""
+        return self._data.get("bindingBridgeVlan")
+
+    @property
+    def custom_ports(self) -> tuple[dict, ...] | None:
+        """Detached saved ordinary/stack port and LAG assignments."""
+        value = self._data.get("customAclPorts")
+        return tuple(deepcopy(value)) if value is not None else None
+
+    @property
+    def custom_switches(self) -> tuple[str, ...] | None:
+        """Selected standalone switches in VLAN attachment mode3."""
+        value = self._data.get("customAclOsws")
+        return tuple(value) if value is not None else None
+
+    @property
+    def custom_stacks(self) -> tuple[str, ...] | None:
+        """Selected switch stacks in VLAN attachment mode3."""
+        value = self._data.get("customAclStacks")
+        return tuple(value) if value is not None else None
+
+    @property
+    def ether_type(self) -> dict | None:
+        """Saved EtherType enablement/value, not an inferred default."""
+        return deepcopy(self._data.get("etherType"))
 
 
-class EapAcl(OmadaApiData):
+class EapAcl(_AclRule):
     """EAP (access point) ACL rule."""
-
-    # Properties defined during acl-listing implementation
 
 
 class GroupProfile(OmadaApiData):

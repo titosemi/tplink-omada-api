@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 from awesomeversion import AwesomeVersion
 
+from .acl_client import _AclOperations
+from .acl_models import AclCreate, AclFamily, AclIdentity, AclMutationResult, AclPreview, AclReferences, AclSnapshot, AclUpdate
 from .clients import (
     OmadaClientDetails,
     OmadaConnectedClient,
@@ -43,7 +45,7 @@ from .devices import (
     OmadaSwitchPortDetails,
 )
 from .exceptions import InvalidDevice, OmadaClientException
-from .networks import DhcpReservation, LanNetwork
+from .networks import DhcpReservation, EapAcl, GatewayAcl, LanNetwork, SwitchAcl
 from .omadaapiconnection import OmadaApiConnection
 from .topology import OmadaTopology
 from .vlans import VlanCreate, VlanUpdate, resolve_vlan_target, validate_vlan_conflicts, validate_vlan_target
@@ -166,6 +168,62 @@ class OmadaSiteClient:
     def __init__(self, site_id: str, api: OmadaApiConnection):
         self._api = api
         self._site_id = site_id
+
+    async def preview_acl_create(self, request: AclCreate) -> AclPreview:
+        """Inspect a complete, validated create proposal without settings writes."""
+        return await _AclOperations(self._api, self._site_id).preview_create(request)
+
+    async def create_acl(self, request: AclCreate, *, expected: AclPreview | None = None) -> AclMutationResult:
+        """Explicitly create and verify saved rules; never retry or clean up automatically."""
+        return await _AclOperations(self._api, self._site_id).create(request, expected=expected)
+
+    async def preview_acl_update(self, identity: AclIdentity, request: AclUpdate) -> AclPreview:
+        """Inspect a preservation-aware edit without settings writes."""
+        return await _AclOperations(self._api, self._site_id).preview_update(identity, request)
+
+    async def update_acl(self, identity: AclIdentity, request: AclUpdate, *, expected: AclPreview | None = None) -> AclMutationResult:
+        """Edit only the bound rule and verify its saved conditions/assignments."""
+        return await _AclOperations(self._api, self._site_id).update(identity, request, expected=expected)
+
+    async def preview_acl_delete(self, identity: AclIdentity) -> AclPreview:
+        """Inspect deletion without cascading or settings writes."""
+        return await _AclOperations(self._api, self._site_id).preview_delete(identity)
+
+    async def delete_acl(self, identity: AclIdentity, *, expected: AclPreview | None = None) -> None:
+        """Delete the bound rule and verify absence plus surviving contents/order."""
+        await _AclOperations(self._api, self._site_id).delete(identity, expected=expected)
+
+    async def preview_acl_move(self, identity: AclIdentity, anchor: AclIdentity, *, before: bool) -> AclPreview:
+        """Inspect immediate relative placement across the complete family chain."""
+        return await _AclOperations(self._api, self._site_id).preview_move(identity, anchor, before=before)
+
+    async def move_acl(self, identity: AclIdentity, anchor: AclIdentity, *, before: bool,
+                       expected: AclPreview | None = None) -> AclMutationResult:
+        """Move within existing priority slots and verify all affected identities."""
+        return await _AclOperations(self._api, self._site_id).move(identity, anchor, before=before, expected=expected)
+
+    async def get_acl_snapshot(self, family: AclFamily) -> AclSnapshot:
+        """Get a complete, detached ACL family inventory and its capabilities."""
+        return await _AclOperations(self._api, self._site_id).snapshot(family)
+
+    async def get_acl_references(self, family: AclFamily) -> AclReferences:
+        """Get kind/site-qualified match and binding references for this family."""
+        return await _AclOperations(self._api, self._site_id).references(family)
+
+    async def get_gateway_acls(self) -> list[GatewayAcl]:
+        """Get all gateway ACL rules, retaining unknown readable fields."""
+        snapshot = await self.get_acl_snapshot(AclFamily.GATEWAY)
+        return [GatewayAcl(rule.raw_data) for rule in snapshot.rules]
+
+    async def get_switch_acls(self) -> list[SwitchAcl]:
+        """Get all switch ACL rules, including disabled rules and saved bindings."""
+        snapshot = await self.get_acl_snapshot(AclFamily.SWITCH)
+        return [SwitchAcl(rule.raw_data) for rule in snapshot.rules]
+
+    async def get_eap_acls(self) -> list[EapAcl]:
+        """Get all access-point ACL rules."""
+        snapshot = await self.get_acl_snapshot(AclFamily.EAP)
+        return [EapAcl(rule.raw_data) for rule in snapshot.rules]
 
     async def block_client(self, mac_or_client: str | OmadaNetworkClient) -> None:
         """Block the specified client from the network."""
