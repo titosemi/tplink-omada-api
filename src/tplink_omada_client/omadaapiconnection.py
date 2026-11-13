@@ -23,6 +23,20 @@ from .exceptions import (
 _PAGE_SIZE: int = 100
 
 
+def _single_attempt_middleware():
+    """Guard each transport handoff without changing shared session settings."""
+    dispatched = False
+
+    async def once(request, handler):
+        nonlocal dispatched
+        if dispatched:
+            raise ConnectionFailed("Automatic HTTP request redispatch suppressed")
+        dispatched = True
+        return await handler(request)
+
+    return once
+
+
 class OmadaApiConnection:
     """Low level Omada API client."""
 
@@ -230,15 +244,19 @@ class OmadaApiConnection:
             for item in data:
                 yield item
 
-    async def request(self, method: str, url: str, params=None, json=None, data: Payload | None = None) -> Any:
-        """Perform a request specific to the controlller, with authentication"""
+    async def request(self, method: str, url: str, params=None, json=None, data: Payload | None = None,
+                      *, retry_on_auth_failure: bool = True) -> Any:
+        """Authenticate requests; disabling retries also prevents transport redispatch and redirects."""
 
         if not await self._check_login():
             await self.login()
 
+        options = {} if retry_on_auth_failure else {"single_attempt": True}
         try:
-            return await self._do_request(method, url, params=params, json=json, data=data)
+            return await self._do_request(method, url, params=params, json=json, data=data, **options)
         except (LoginFailed, LoginSessionClosed):
+            if not retry_on_auth_failure:
+                raise
             await self.login()
             return await self._do_request(method, url, params=params, json=json, data=data)
 
@@ -249,7 +267,8 @@ class OmadaApiConnection:
             version, _ = await self._get_controller_info()
         return AwesomeVersion(version)
 
-    async def _do_request(self, method: str, url: str, params=None, json=None, data: Payload | None = None) -> Any:
+    async def _do_request(self, method: str, url: str, params=None, json=None, data: Payload | None = None,
+                          *, single_attempt: bool = False) -> Any:
         """Perform a request on the controller, and unpack the response."""
 
         session = await self._get_session()
@@ -263,6 +282,8 @@ class OmadaApiConnection:
             headers["Referer"] = self._url + "/"
             headers["Origin"] = self._url
 
+        # Per-request middleware overrides session retry middleware for explicitly single-attempt writes.
+        options = {"middlewares": (_single_attempt_middleware(),), "allow_redirects": False} if single_attempt else {}
         try:
             async with session.request(
                 method,
@@ -272,6 +293,7 @@ class OmadaApiConnection:
                 json=json,
                 data=data,
                 ssl=self._verify_ssl,
+                **options,
             ) as response:
                 if response.status != 200:
                     if response.content_type == "application/json":
