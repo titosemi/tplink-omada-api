@@ -62,6 +62,28 @@ Where `NAME` is a name of your choosing to identify the targeted controller. `--
 default site name, 'Default'.  If you do not provide a password as an argument, you will be prompted for a
 password.
 
+### Configuration files
+
+New configurations are stored in `$XDG_CONFIG_HOME/omada/config.ini`, or
+`~/.config/omada/config.ini` when `XDG_CONFIG_HOME` is unset, empty or not an
+absolute path. An existing XDG file takes precedence. Otherwise, an existing
+`~/.omada.cfg` continues to be read and updated in place. Files are not merged
+or automatically migrated. An unreadable or malformed selected file produces
+an error rather than falling back to another file.
+
+New application directories are private (`0700`); saved configuration files
+use `0600`. Existing parent-directory permissions are left unchanged. Saves
+replace the selected file only after the complete new contents have been
+written; a failed save keeps the previous file. User-managed file symlinks
+remain intact.
+
+Enter passwords literally at the prompt; percent signs need no special escaping.
+The stored INI format retains doubled percent signs (`%%`) for compatibility
+with existing files/readers. If editing the INI manually, write each password
+percent as `%%`. Password placeholders such as `%(username)s` are not expanded
+into other configuration values. Configuration files contain credentials in
+plain text; keep them private and out of version control.
+
 Once you have successfully targeted a controller you can test that things are working by running:
 
 ```sh
@@ -147,7 +169,7 @@ The library provides typed `VlanCreate` and `VlanUpdate` requests in `tplink_oma
 
 When applying a previously resolved network ID through the library, pass `by_id=True` to `update_vlan` or `delete_vlan` (also supported by their preview helpers). This fails if that ID disappears instead of treating it as another network's name. The CLI automatically uses this strict identity mode after its initial ID/name selection.
 
-On a read-back failure, inspect the controller before retrying: a write may already have succeeded. There is no automatic write retry or broad cleanup at the lifecycle layer. To reverse an update, explicitly apply the old name/ID; to remove a created test network, preview deletion by its exact ID and explicitly apply it. Do not recreate a deleted network expecting restored IDs or dependencies. Routed LAN, gateway subnet and DHCP mutations remain a separate validation gate.
+On a write timeout/disconnect or read-back failure, inspect the controller before retrying: a write may already have succeeded. There is no automatic write retry or broad cleanup at the lifecycle layer. To reverse an update, explicitly apply the old name/ID; to remove a created test network, preview deletion by its exact ID and explicitly apply it. Do not recreate a deleted network expecting restored IDs or dependencies. Routed LAN, gateway subnet and DHCP mutations remain a separate validation gate.
 
 To see a list of all the available commands, run:
 
@@ -181,3 +203,32 @@ There is a VS Code development container, which sets up all of the requirements 
 ## License
 
 MIT Open Source license.
+
+### Controller HTTPS certificates
+
+Upload a PFX certificate (prompts for its password if `--password` is omitted):
+
+```sh
+omada set-certificate controller.pfx
+omada set-certificate controller.pfx --password ''
+```
+
+Upload a PEM certificate or certificate chain with its separate, unencrypted private key:
+
+```sh
+omada set-certificate fullchain.pem --key-file privkey.pem
+```
+
+The key option selects PEM automatically. Use `--format JKS` for a Java keystore:
+
+```sh
+omada set-certificate controller.jks --format JKS
+```
+
+In the Python API, existing `await client.set_certificate("controller.pfx", "password")`
+calls continue to work. For PEM, use
+`await client.set_certificate("fullchain.pem", key_file="privkey.pem")`;
+for JKS, use `await client.set_certificate("controller.jks", "password", cert_type="JKS")`.
+PEM does not prompt for a password and requires an unencrypted key. Key algorithm
+support depends on the controller firmware. Rebooting the controller after upload to
+apply the new certificate seems to be unnecessary, on version 6.3 at least.
