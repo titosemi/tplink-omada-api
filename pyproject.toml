@@ -18,7 +18,8 @@ classifiers = [
 ]
 dependencies = [
   "aiohttp >= 3.12.2, <4",
-  "awesomeversion >= 25.8.0"
+  "awesomeversion >= 25.8.0",
+  "cryptography>=44",
 ]
 
 [project.scripts]

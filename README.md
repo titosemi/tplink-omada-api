@@ -440,6 +440,47 @@ delete an unwanted new rule only by its confirmed exact ID. Deleting a rule
 cannot promise restoration of its original ID. Live testing and recovery need
 the operator's explicit approved scope; these commands never arrange that scope
 automatically.
+### WireGuard interfaces and peers
+
+`omada wireguard` manages the controller's WireGuard interfaces (also called servers) and peers. The interface/peer API was inspected on controller **5.15.8.12**; live list/status reads were confirmed. Writes are tested offline against that UI contract, not certified on live forwarding devices. See [the API contract](docs/wireguard-api.md) for version limits. Newer separate VPN-server/client policy APIs are not assumed compatible.
+
+```sh
+omada wireguard interface list
+omada wireguard peer list
+omada wireguard status
+
+# Create an interface/server. This previews; append --apply to write.
+omada wireguard interface create --name remote --local-ip 10.90.0.1
+
+# Generate a local client private key; prints only its public key.
+omada wireguard keygen --output alice.key
+omada wireguard peer create --name alice --interface remote \
+  --private-key-file alice.key --allow-address 10.90.0.2/32
+
+# Inspect or modify existing resources. Mutations preview unless --apply is added.
+omada wireguard interface show remote
+omada wireguard interface modify remote --listen-port 51821
+omada wireguard peer modify alice --keepalive 25
+omada wireguard peer disable alice
+omada wireguard peer enable alice
+omada wireguard peer delete alice
+omada wireguard interface delete remote
+
+# Export a client configuration using an explicitly supplied, matching client key.
+omada wireguard peer export alice --private-key-file alice.key \
+  --address 10.90.0.2/32 --endpoint vpn.example.org \
+  --route 192.168.20.0/24 --dns 192.168.20.1 --output alice.conf
+```
+
+`server` is an alias for `interface`. The same interfaces and peers support site-to-site: specify the remote gateway's public key, remote LAN CIDRs with repeated `--allow-address`, and `--endpoint` plus `--endpoint-port` on the initiating side. DNS endpoints require controller support. Existing resources resolve by exact ID or unambiguous name; `--id` enforces exact-ID selection. Peer `--interface` selects an existing interface.
+
+Private and preshared keys are redacted from normal output and previews. `keygen` and `peer export` create new files with mode `0600` and refuse existing files or symlinks. The controller cannot recover a client's private key from its public key; retain each client key securely. Interface creation generates a server key locally if `--private-key-file` is omitted; a separate preview/apply invocation generates a new key each time. Cryptography's X25519 implementation derives public keys locally.
+
+Updates preserve omitted options; explicit `--clear-endpoint`, `--clear-preshared-key`, or `--comment ''` clear optional peer fields. `--no-enabled` creates/updates a disabled resource. Interface deletion refuses attached peers; remove or reassign them explicitly first. No automatic cascade, rollback or write retry occurs. An uncertain write exits nonzero: inspect controller state before retrying. The client checks for observed drift but cannot provide an atomic controller transaction.
+
+Export `--route` defines client destination routes; peer `--allow-address` defines addresses associated with that peer on the gateway. Neither substitutes for gateway ACL authorization. Use IP/IP-port groups and gateway ACLs to enforce VLAN/IP/port access restrictions. Successful writes verify saved configuration, not provisioning completion or packet forwarding.
+
+Python access uses `site.wireguard`: `interfaces()`, `peers()`, `status()`, `show(kind, target)`, `preview_create/update/delete`, and `create/update/delete`. Typed requests and `WireGuardKind` live in `tplink_omada_client.wireguard`. Pass `expected=preview` to bind a write to the earlier inspected state. Read records expose redacted `.data`; `.raw_data` and preview `.payload` are explicit secret-bearing library accessors.
 
 To see a list of all the available commands, run:
 

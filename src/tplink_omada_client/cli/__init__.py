@@ -41,6 +41,7 @@ from . import (
     command_vlans,
     command_vpn,
     command_wan,
+    command_wireguard,
 )
 from .config import ConfigError
 
@@ -90,6 +91,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     command_controller_info.arg_parser(subparsers)
     command_vlans.arg_parser(subparsers)
     command_acls.arg_parser(subparsers)
+    command_wireguard.arg_parser(subparsers)
 
     try:
         args = parser.parse_args(args=argv)

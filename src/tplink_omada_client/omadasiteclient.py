@@ -64,6 +64,7 @@ from .omadaapiconnection import OmadaApiConnection, _RequestObservation
 from .topology import OmadaTopology
 from .vlans import VlanCreate, VlanUpdate, resolve_vlan_target, validate_vlan_conflicts, validate_vlan_target
 from .vpn import _VPN_LIST_ENDPOINTS, OmadaVpnCategory, OmadaVpnPolicy
+from .wireguard_client import WireGuardClient
 
 
 @dataclass
@@ -920,6 +921,11 @@ class OmadaSiteClient:
         )
 
         return True
+
+    @property
+    def wireguard(self) -> WireGuardClient:
+        """Manage the site's WireGuard interfaces, peers and tunnel status."""
+        return WireGuardClient(self._api, self._site_id)
 
     async def get_vpn_policies(self) -> list[OmadaVpnPolicy]:
         """Get all VPN policies (server / client / site-to-site) for the site."""

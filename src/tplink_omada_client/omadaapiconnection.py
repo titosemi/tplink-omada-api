@@ -48,6 +48,20 @@ class _RequestObservation:
         self._attempts[attempt] = "acknowledged"
 
 
+def _single_attempt_middleware():
+    """Guard each transport handoff without changing shared session settings."""
+    dispatched = False
+
+    async def once(request, handler):
+        nonlocal dispatched
+        if dispatched:
+            raise ConnectionFailed("Automatic HTTP request redispatch suppressed")
+        dispatched = True
+        return await handler(request)
+
+    return once
+
+
 class OmadaApiConnection:
     """Low level Omada API client."""
 
@@ -257,7 +271,7 @@ class OmadaApiConnection:
 
     async def request(
         self, method: str, url: str, params=None, json=None, data: Payload | None = None,
-        *, observation: _RequestObservation | None = None,
+        *, observation: _RequestObservation | None = None, retry_on_auth_failure: bool = True,
     ) -> Any:
         """Perform an authenticated request, optionally observing its handoffs."""
 
@@ -267,9 +281,13 @@ class OmadaApiConnection:
         kwargs: dict[str, Any] = {"params": params, "json": json, "data": data}
         if observation is not None:
             kwargs["observation"] = observation
+        if not retry_on_auth_failure:
+            kwargs["single_attempt"] = True
         try:
             return await self._do_request(method, url, **kwargs)
         except (LoginFailed, LoginSessionClosed):
+            if not retry_on_auth_failure:
+                raise
             await self.login()
             return await self._do_request(method, url, **kwargs)
 
@@ -282,7 +300,7 @@ class OmadaApiConnection:
 
     async def _do_request(
         self, method: str, url: str, params=None, json=None, data: Payload | None = None,
-        *, observation: _RequestObservation | None = None,
+        *, observation: _RequestObservation | None = None, single_attempt: bool = False,
     ) -> Any:
         """Perform a request on the controller, and unpack the response."""
 
@@ -302,6 +320,7 @@ class OmadaApiConnection:
             attempt = observation.attempt_count
             observation._attempts.append("unresolved")
 
+        options = {"middlewares": (_single_attempt_middleware(),), "allow_redirects": False} if single_attempt else {}
         try:
             async with session.request(
                 method,
@@ -311,6 +330,7 @@ class OmadaApiConnection:
                 json=json,
                 data=data,
                 ssl=self._verify_ssl,
+                **options,
             ) as response:
                 return await self._unpack_response(response, observation, attempt)
 
