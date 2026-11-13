@@ -11,7 +11,16 @@ from .definitions import (
     OmadaSoftwareUpdateInfo,
 )
 from .devices import OmadaSwitchPortDetails
-from .networks import DhcpReservation
+from .networks import (
+    DhcpReservation,
+    EapAcl,
+    GatewayAcl,
+    GroupProfile,
+    IpMacBinding,
+    LanNetwork,
+    LanProfile,
+    SwitchAcl,
+)
 from .omadaclient import OmadaClient, OmadaSite
 from .omadasiteclient import (
     AccessPointPortSettings,
@@ -29,7 +38,13 @@ __all__ = [
     "AccessPointPortSettings",
     "AccessPointRadioSettings",
     "DhcpReservation",
+    "EapAcl",
+    "GatewayAcl",
     "GatewayPortSettings",
+    "GroupProfile",
+    "IpMacBinding",
+    "LanNetwork",
+    "LanProfile",
     "OmadaClient",
     "OmadaClientFixedAddress",
     "OmadaClientSettings",
@@ -47,6 +62,7 @@ __all__ = [
     "OmadaVpnPolicy",
     "OmadaVpnType",
     "PortProfileOverrides",
+    "SwitchAcl",
     "SwitchPortSettings",
     "clients",
     "definitions",
