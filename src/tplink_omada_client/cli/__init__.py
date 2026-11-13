@@ -10,6 +10,7 @@ from tplink_omada_client.exceptions import LoginFailed
 from . import (
     command_access_point,
     command_access_points,
+    command_acls,
     command_block_client,
     command_certificate,
     command_client,
@@ -88,6 +89,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     command_wan.arg_parser(subparsers)
     command_controller_info.arg_parser(subparsers)
     command_vlans.arg_parser(subparsers)
+    command_acls.arg_parser(subparsers)
 
     try:
         args = parser.parse_args(args=argv)

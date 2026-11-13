@@ -289,6 +289,158 @@ When applying a previously resolved network ID through the library, pass `by_id=
 
 On a write timeout/disconnect or read-back failure, inspect the controller before retrying: a write may already have succeeded. There is no automatic write retry or broad cleanup at the lifecycle layer. To reverse an update, explicitly apply the old name/ID; to remove a created test network, preview deletion by its exact ID and explicitly apply it. Do not recreate a deleted network expecting restored IDs or dependencies. Routed LAN, gateway subnet and DHCP mutations remain a separate validation gate.
 
+### ACLs (gateway, switch and access point)
+
+Use `omada acl list` to inspect all families, or `--type gateway|switch|eap` to
+select one. `show` displays the complete saved rule, including its direction,
+conditions and switch attachment. These commands consume existing networks,
+groups, SSIDs, schedules, ports and VPNs; they never create those resources.
+
+```sh
+omada acl list --type gateway
+omada acl list --type switch --dump
+omada acl show <rule-id> --type eap --id
+```
+
+**Every mutation previews by default.** Add `--apply` to execute; the command
+re-reads the inspected target, references and family order before writing, then
+verifies saved state. Preview and apply are separate invocations when you run the
+command twice: the second invocation inspects current state, not a persisted
+approval. Global `-t NAME` selects the normal configured controller/site.
+
+Create examples below use placeholders for existing reference IDs. Replace them
+with IDs from your controller and inspect the preview before adding `--apply`:
+
+```sh
+# Gateway: explicit traffic direction is required.
+omada acl create --type gateway --name example-gateway --policy permit --protocol 6 \
+  --source-type ip-group --source-id <source-ip-group-id> \
+  --destination-type ip-group --destination-id <destination-ip-group-id> \
+  --direction lan-to-wan
+
+# Switch: explicit attachment is required; this selects one existing port.
+omada acl create --type switch --name example-switch --policy permit --protocol 6 \
+  --source-type ip-group --source-id <source-ip-group-id> \
+  --destination-type ip-group --destination-id <destination-ip-group-id> \
+  --binding-mode custom-ports --switch-port <switch-mac> 1
+
+# Access point: matching existing SSID/network/group references defines scope.
+omada acl create --type eap --name example-ap --policy permit --protocol 6 \
+  --source-type ssid --source-id <ssid-id> \
+  --destination-type ip-group --destination-id <destination-ip-group-id>
+```
+
+For **each** family (`gateway`, `switch`, `eap`), inspect and manage the saved
+rule with the same ordinary commands. Substitute the chosen family and exact
+rule/anchor IDs below. These examples still preview; add `--apply` deliberately:
+
+```sh
+omada acl show <rule-id> --type <family> --id
+omada acl modify <rule-id> --type <family> --id --name renamed-example
+omada acl move <rule-id> --type <family> --id --before <anchor-rule-id>
+omada acl disable <rule-id> --type <family> --id
+omada acl enable <rule-id> --type <family> --id
+omada acl delete <rule-id> --type <family> --id
+```
+
+`--id` is strict for both the rule and move anchor: a vanished ID never falls
+back to another rule's name. Without it, an exact ID or unambiguous exact name
+is accepted. Move requires exactly one of `--before` and `--after`; it includes
+disabled rules and uses the complete family's existing index slots.
+
+#### Conditions and attachments
+
+- Common fields: `--name` (up to 512 UTF-16 code units), `--policy deny|permit`,
+  repeated `--protocol` (supported IANA numbers, or `all` alone),
+  `--source-type`/`--destination-type` with repeated corresponding `--source-id`/
+  `--destination-id`, and `--enabled`/`--no-enabled`. Run `omada acl create --help`
+  for selector names. Family, capability, direction, address-family and
+  same-site reference checks remain authoritative; not every selector or
+  protocol is allowed in every family. Country selectors use canonical country
+  names, not ISO codes. Group selectors validate the actual group kind.
+- Gateway: repeat `--direction lan-to-lan|lan-to-wan`, `--wan-in <wan-id>` and
+  `--vpn-in <vpn-id>` to replace the complete direction selection. Use
+  `--state-mode auto|manual` and repeated `--state new|established|invalid|related`
+  for connection states; `--syslog`/`--no-syslog` requires supported, configured
+  remote logging when enabling; `--ipsec 0|1|2` follows controller support.
+- Gateway/switch: `--schedule <schedule-id>` selects an existing schedule;
+  `--clear-schedule` explicitly removes it. `--bi-directional` is create-only,
+  where supported, and requires verification of both newly created rules.
+- Switch attachments: `--binding-mode all-ports`; `custom-ports` with repeated
+  `--switch-port MAC PORT`, `--switch-lag MAC LAG`,
+  `--stack-port STACK MASTER_MAC UNIT/SLOT/PORT` or
+  `--stack-lag STACK MASTER_MAC LAG`; `vlan` with `--vlan-network-id ID` or
+  `--bridge-vlan NUMBER`; or `selected-vlan` with the VLAN selection and repeated
+  `--switch-id MAC`/`--stack-id ID`. Existing port/LAG membership and device
+  eligibility are checked. An edit can replace targets **within the saved
+  attachment mode**, but cannot convert ports into VLAN attachment or vice
+  versa. No implicit delete/recreate occurs.
+- Switch EtherType: `--ether-type HEX` enables the supported hexadecimal match;
+  `--no-ether-type` disables it. Family-inapplicable options are refused, even
+  explicit false values, rather than silently ignored.
+
+Omitted update options preserve current supported settings. Supplied collections
+replace their entire corresponding collection; they do not append. False is an
+explicit value, not omission. Unsupported or unknown writable fields cause a
+refusal rather than being silently dropped. `--clear-schedule` is the explicit
+schedule-clear operation; an empty selector collection is not an implicit broad
+match and is accepted only for a selector that defines that representation.
+
+#### Typed library and recovery
+
+`tplink_omada_client.acl_models` provides frozen `GatewayAclCreate/Update`,
+`SwitchAclCreate/Update`, `EapAclCreate/Update`, selectors, directions, bindings,
+`AclFamily`, `AclIdentity`, previews and results. `OmadaSiteClient` exposes
+`get_gateway_acls`, `get_switch_acls`, `get_eap_acls`, `get_acl_snapshot` and
+`get_acl_references`, plus `preview_acl_create/update/delete/move` and explicit
+write methods `create_acl`, `update_acl`, `delete_acl`, `move_acl`.
+
+```python
+from tplink_omada_client.acl_models import AclFamily, AclIdentity, EapAclUpdate
+
+identity = AclIdentity(AclFamily.EAP, "existing-rule-id")
+change = EapAclUpdate(enabled=False)
+preview = await site.preview_acl_update(identity, change)  # reads only
+# Inspect preview.before, preview.after, preview.warnings and preview.handoffs.
+result = await site.update_acl(identity, change, expected=preview)  # explicit write
+assert result.identities == (identity,)
+```
+
+Use `expected=preview` to bind an explicit write to an earlier library preview;
+changed relevant state is refused. No-op edits and already-satisfied moves do
+not write. Reads and writes share the library's existing controller compatibility
+policy. The ACL contract was inspected in the installed **5.15.8.12** UI and
+read-only API; mutation journeys are covered offline through the authenticated
+wrapper and a synthetic controller. **Live ACL mutations and device forwarding
+have not been certified**, and other versions are not guaranteed by that source
+profile.
+
+An ACL can interrupt management access. Known active management-denial matches
+are refused, but incomplete topology is **not** proof of safety. Maintain an
+independent recovery path before live policy, attachment or ordering changes.
+The controller does not offer an atomic compare-and-swap here: another writer
+can change policy after the final read. This client detects observed drift and
+collateral saved changes, but provides no multi-writer transaction guarantee.
+
+A successful result means verified **saved controller configuration**, not that
+devices finished provisioning or packets were tested. If a dispatched write
+cannot be verified, `AclWriteUncertain` retains its preview, attempt count,
+acknowledgement state and any observed snapshot; the CLI exits nonzero without
+reporting success. Cancellation propagates, with `acl_write_context` when a
+write may have been dispatched. There is no ACL-layer automatic retry, rollback,
+cleanup or consumer detachment; inherited authentication may redispatch, and
+those attempts remain part of the uncertainty assessment.
+
+After uncertainty, first list/show the exact family and IDs and compare them
+with the preview. Do **not** blindly repeat a create, delete or reorder. If both
+bidirectional records cannot be identified, inspect the complete family for
+partial creation before deciding on a subsequent operation. Restore an old
+configuration or order only through a separately reviewed explicit update/move;
+delete an unwanted new rule only by its confirmed exact ID. Deleting a rule
+cannot promise restoration of its original ID. Live testing and recovery need
+the operator's explicit approved scope; these commands never arrange that scope
+automatically.
+
 To see a list of all the available commands, run:
 
 ```sh
