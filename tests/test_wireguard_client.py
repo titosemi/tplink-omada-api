@@ -13,6 +13,7 @@ class Controller:
 
     def __init__(self):
         self.interfaces = []
+        self.routes = []
         self.peers = []
         self.calls = []
         self.failure = None
@@ -26,6 +27,8 @@ class Controller:
         peer = "/wireguard/peer" in url
         rows = self.peers if peer else self.interfaces
         if method == "get":
+            if "insight/routing/gateway" in url:
+                return {"totalRows": len(self.routes), "currentPage": 1, "currentSize": 100, "data": deepcopy(self.routes)}
             if "insight/" in url:
                 return {"totalRows": 0, "currentPage": 1, "currentSize": 100, "data": []}
             return {"totalRows": len(rows), "currentPage": 1, "currentSize": 100, "data": deepcopy(rows), "supportDomain": True}
@@ -288,3 +291,40 @@ def test_interface_key_rotation_verifies_reported_public_key():
     api.request = keep_old_public_key
     with pytest.raises(WireGuardWriteUncertain):
         run(client.update(WireGuardKind.INTERFACE, "wg-a", WireGuardInterfaceUpdate(private_key=OTHER_PRIVATE)))
+
+
+def test_diagnose_distinguishes_live_gateway_routes_from_empty_controller():
+    api, client = setup_client()
+    api.interfaces = []
+    api.routes = [
+        {"id": 5, "interfaceName": "wg1998973948", "destinationIp": ["192.169.90.2"], "nextHop": "0.0.0.0"},
+        {"id": 6, "interfaceName": "wg1998973948", "destinationIp": ["192.169.90.10"], "nextHop": "0.0.0.0"},
+        {"id": 1, "interfaceName": "WAN", "destinationIp": ["0.0.0.0/0"], "nextHop": "192.168.100.1"},
+    ]
+    report = run(client.diagnose())
+    assert report["controllerInterfaceCount"] == 0
+    assert report["controllerPeerCount"] == 0
+    assert report["controllerGatewayMismatch"] is True
+    assert report["gatewayWireGuardInterfaces"] == [{"name": "wg1998973948", "destinations": ["192.169.90.10", "192.169.90.2"]}]
+    assert all(call[0] == "get" for call in api.calls)
+
+
+def test_create_refuses_empty_controller_with_live_wireguard_routes():
+    from tplink_omada_client.wireguard import WireGuardInterfaceCreate
+
+    api, client = setup_client()
+    api.interfaces = []
+    api.routes = [{"id": 1, "interfaceName": "wg1998973948", "destinationIp": ["192.169.90.2"]}]
+    with pytest.raises(ValueError, match="gateway.*controller"):
+        run(client.create(WireGuardInterfaceCreate("replacement", "192.169.90.1", PRIVATE)))
+    assert all(call[0] == "get" for call in api.calls)
+
+
+def test_first_interface_create_still_works_when_both_inventories_are_empty():
+    from tplink_omada_client.wireguard import WireGuardInterfaceCreate
+
+    api, client = setup_client()
+    api.interfaces = []
+    record = run(client.create(WireGuardInterfaceCreate("new", "192.169.90.1", PRIVATE)))
+    assert record.name == "new"
+    assert [call[0] for call in api.calls].count("post") == 1

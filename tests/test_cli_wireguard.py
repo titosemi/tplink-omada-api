@@ -104,3 +104,13 @@ def test_status_and_list_use_read_only_commands(monkeypatch, capsys):
         assert code == 0
         assert all(method == "get" for method, *_ in api.calls)
         assert PRIVATE not in capsys.readouterr().out
+
+
+def test_diagnose_cli_reports_controller_and_gateway_separately(monkeypatch, capsys):
+    code, api = command(monkeypatch, ["diagnose"])
+    assert code == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["controllerInterfaceCount"] == 1
+    assert report["gatewayWireGuardInterfaces"] == []
+    assert report["controllerGatewayMismatch"] is False
+    assert all(call[0] == "get" for call in api.calls)

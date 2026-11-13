@@ -103,8 +103,8 @@ async def _export(args, client, peer):
 
 
 async def _manage(args, client):
-    if args["wg_command"] == "status":
-        _print(await client.status())
+    if args["wg_command"] in {"status", "diagnose"}:
+        _print(await (client.status() if args["wg_command"] == "status" else client.diagnose()))
         return
     kind, operation = WireGuardKind(args["wg_kind"]), args["wg_operation"]
     if operation == "list":
@@ -209,6 +209,9 @@ def arg_parser(subparsers):
     keygen.add_argument("--output", required=True, help="New private key file (mode 0600)")
     keygen.set_defaults(func=command_wireguard)
     commands.add_parser("status", help="Show tunnel handshakes and traffic reported by the controller").set_defaults(func=command_wireguard)
+    commands.add_parser("diagnose", help="Compare controller inventory with live gateway WireGuard routes").set_defaults(
+        func=command_wireguard
+    )
     for kind in WireGuardKind:
         resource = commands.add_parser(
             kind.value, aliases=["server"] if kind is WireGuardKind.INTERFACE else [], help="Manage " + kind.value + " resources"

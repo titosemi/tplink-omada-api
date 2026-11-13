@@ -448,6 +448,7 @@ automatically.
 omada wireguard interface list
 omada wireguard peer list
 omada wireguard status
+omada wireguard diagnose
 
 # Create an interface/server. This previews; append --apply to write.
 omada wireguard interface create --name remote --local-ip 10.90.0.1
@@ -473,6 +474,8 @@ omada wireguard peer export alice --private-key-file alice.key \
 ```
 
 `server` is an alias for `interface`. The same interfaces and peers support site-to-site: specify the remote gateway's public key, remote LAN CIDRs with repeated `--allow-address`, and `--endpoint` plus `--endpoint-port` on the initiating side. DNS endpoints require controller support. Existing resources resolve by exact ID or unambiguous name; `--id` enforces exact-ID selection. Peer `--interface` selects an existing interface.
+
+An empty controller list does not establish that the gateway has no WireGuard configuration. `wireguard diagnose` independently reads the gateway routing table and reports live `wg` interfaces and destinations alongside controller inventory counts. Those routes are evidence of running interfaces, not recovered peer names, keys, complete configuration, or handshake status. If controller interfaces are empty while gateway WireGuard routes remain, mutation previews and writes refuse to proceed. Resolve that controller/gateway mismatch before applying new configuration or reprovisioning; the CLI never restores or synchronizes it automatically.
 
 Private and preshared keys are redacted from normal output and previews. `keygen` and `peer export` create new files with mode `0600` and refuse existing files or symlinks. The controller cannot recover a client's private key from its public key; retain each client key securely. Interface creation generates a server key locally if `--private-key-file` is omitted; a separate preview/apply invocation generates a new key each time. Cryptography's X25519 implementation derives public keys locally.
 

@@ -1,7 +1,9 @@
 """Verified WireGuard lifecycle for the controller's interface/peer API."""
 
 import asyncio
+import ipaddress
 import json
+import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -133,6 +135,36 @@ class WireGuardClient:
         rows, _ = await self._list("insight/wireguard")
         return redact(rows)
 
+    async def _runtime_interfaces(self) -> list[dict]:
+        rows, _ = await self._list("insight/routing/gateway")
+        interfaces: dict[str, set[str]] = {}
+        for row in rows:
+            name = row.get("interfaceName")
+            if not isinstance(name, str):
+                raise TypeError("Malformed gateway routing interface")
+            if not re.fullmatch(r"wg[0-9]+", name):
+                continue
+            destinations = row.get("destinationIp")
+            if not isinstance(destinations, list) or not destinations or any(not isinstance(item, str) for item in destinations):
+                raise ValueError("Malformed gateway WireGuard route destinations")
+            for destination in destinations:
+                ipaddress.ip_network(destination, strict=False)
+            interfaces.setdefault(name, set()).update(destinations)
+        return [{"name": name, "destinations": sorted(destinations)} for name, destinations in sorted(interfaces.items())]
+
+    async def diagnose(self) -> dict:
+        """Compare controller inventory with independently reported live gateway routes."""
+        interfaces = await self.interfaces()
+        peers = await self.peers()
+        runtime = await self._runtime_interfaces()
+        return {
+            "controllerInterfaceCount": len(interfaces),
+            "controllerPeerCount": len(peers),
+            "gatewayWireGuardInterfaces": runtime,
+            "controllerGatewayMismatch": bool(runtime) and not interfaces,
+            "note": "Live routes identify gateway interfaces and destinations, not complete peer configuration or handshake status.",
+        }
+
     async def show(self, kind: WireGuardKind, target: str, *, by_id=False) -> WireGuardRecord:
         _kind(kind)
         rows = await (self.interfaces() if kind is WireGuardKind.INTERFACE else self.peers())
@@ -146,6 +178,11 @@ class WireGuardClient:
     async def _snapshot(self):
         interfaces, _ = await self._list(_ENDPOINTS[WireGuardKind.INTERFACE], kind=WireGuardKind.INTERFACE)
         peers, domain = await self._list(_ENDPOINTS[WireGuardKind.PEER], kind=WireGuardKind.PEER)
+        if not interfaces and await self._runtime_interfaces():
+            raise ValueError(
+                "The gateway has live WireGuard routes but the controller lists no interfaces; "
+                "changes are refused until the configuration mismatch is resolved. Use wireguard diagnose."
+            )
         return {
             "context": [
                 urlsplit(self._api._url)._replace(query="", fragment="", path="").geturl(),
