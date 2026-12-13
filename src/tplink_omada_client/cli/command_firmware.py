@@ -12,12 +12,18 @@ async def command_firmware(args) -> int:
     config = get_target_config(controller)
 
     async with to_omada_connection(config) as client:
-        controller_updates = await client.check_firmware_updates()
+        try:
+            controller_updates = await client.check_firmware_updates(channel=args.get("channel"))
+        except ValueError as error:
+            print(error)
+            return 1
         controller_update_found = False
         if controller_updates.software:
             software_update = controller_updates.software
             status = "\u2757 UPDATE" if software_update.upgrade else "\u2713 UP-TO-DATE"
-            print(f"{'Controller Software':<30} {software_update.current_version:<36} {software_update.latest_version:<36} {status}")
+            current = software_update.current_version or "unknown"
+            latest = software_update.latest_version or "unknown"
+            print(f"{'Controller Software':<30} {current:<36} {latest:<36} {status}")
             if software_update.upgrade and software_update.release_notes and args["release_notes"]:
                 print(f"  Release Notes: {software_update.release_notes}")
             controller_update_found = True
@@ -25,7 +31,9 @@ async def command_firmware(args) -> int:
         if controller_updates.hardware:
             hardware_update = controller_updates.hardware
             status = "\u2757 UPDATE" if hardware_update.upgrade else "\u2713 UP-TO-DATE"
-            print(f"{'Controller Firmware':<30} {hardware_update.current_version:<36} {hardware_update.latest_version:<36} {status}")
+            current = hardware_update.current_version or "unknown"
+            latest = hardware_update.latest_version or "unknown"
+            print(f"{'Controller Firmware':<30} {current:<36} {latest:<36} {status}")
             if hardware_update.upgrade and hardware_update.release_notes and args["release_notes"]:
                 print(f"  Release Notes: {hardware_update.release_notes}")
             controller_update_found = True
@@ -59,3 +67,7 @@ def arg_parser(subparsers) -> None:
 
     firmware_parser.add_argument("-d", "--dump", help="Output raw firmware information", action="store_true")
     firmware_parser.add_argument("-rn", "--release-notes", help="Show release notes for firmware updates", action="store_true")
+    firmware_parser.add_argument(
+        "--channel", type=int, metavar="ID",
+        help="Controller release channel ID (0 for release; Omada 6.3+). Defaults to the configured channel; does not change it.",
+    )

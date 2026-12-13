@@ -1,10 +1,15 @@
 """Client for Omada Site requests."""
 
-from collections.abc import AsyncIterable
-from dataclasses import dataclass
+import asyncio
+from collections.abc import AsyncIterable, Mapping
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from typing import Any
 
 from awesomeversion import AwesomeVersion
 
+from .acl_client import _AclOperations
+from .acl_models import AclCreate, AclFamily, AclIdentity, AclMutationResult, AclPreview, AclReferences, AclSnapshot, AclUpdate
 from .clients import (
     OmadaClientDetails,
     OmadaConnectedClient,
@@ -16,16 +21,21 @@ from .clients import (
 )
 from .definitions import (
     BandwidthControl,
+    ChannelWidth,
     Eth802Dot1X,
     LedSetting,
     LinkDuplex,
     LinkSpeed,
     NetworkTagsSetting,
     PoEMode,
+    RadioId,
 )
 from .devices import (
     OmadaAccesPointLanPortSettings,
     OmadaAccessPoint,
+    OmadaAccessPointRadioSettings,
+    OmadaApChannel,
+    OmadaApRadioChannels,
     OmadaDevice,
     OmadaFirmwareUpdate,
     OmadaGateway,
@@ -37,12 +47,24 @@ from .devices import (
     OmadaSwitchPort,
     OmadaSwitchPortDetails,
 )
-from .exceptions import (
-    InvalidDevice,
-    OmadaClientException,
+from .exceptions import ConnectionFailed, GroupWriteUncertain, InvalidDevice, OmadaClientException
+from .group_models import GroupContext, GroupCreate, GroupIdentity, GroupPreview, GroupUpdate, _safe_controller_endpoint
+from .groups import (
+    build_group_create,
+    build_group_delete,
+    build_group_update,
+    canonical_mac,
+    group_payload,
+    same_group_content,
+    selected_group,
+    validate_inventory,
 )
-from .omadaapiconnection import OmadaApiConnection
+from .networks import DhcpReservation, EapAcl, GatewayAcl, GroupProfile, LanNetwork, SwitchAcl
+from .omadaapiconnection import OmadaApiConnection, _RequestObservation
+from .topology import OmadaTopology
+from .vlans import VlanCreate, VlanUpdate, resolve_vlan_target, validate_vlan_conflicts, validate_vlan_target
 from .vpn import _VPN_LIST_ENDPOINTS, OmadaVpnCategory, OmadaVpnPolicy
+from .wireguard_client import WireGuardClient
 
 
 @dataclass
@@ -109,6 +131,21 @@ class AccessPointPortSettings:
 
 
 @dataclass
+class AccessPointRadioSettings:
+    """
+    Settings that can be applied to one radio of an access point
+
+    Specify the values you want to modify. The remaining values will be unaffected
+    """
+
+    radio_enabled: bool | None = None
+    channel_width: ChannelWidth | None = None
+    # The 802.11 channel number, e.g. 36. Use 0 to let the access point choose.
+    channel: int | None = None
+    tx_power: int | None = None
+
+
+@dataclass
 class GatewayPortSettings:
     """
     Settings that can be applied to network ports on gateways
@@ -146,6 +183,62 @@ class OmadaSiteClient:
     def __init__(self, site_id: str, api: OmadaApiConnection):
         self._api = api
         self._site_id = site_id
+
+    async def preview_acl_create(self, request: AclCreate) -> AclPreview:
+        """Inspect a complete, validated create proposal without settings writes."""
+        return await _AclOperations(self._api, self._site_id).preview_create(request)
+
+    async def create_acl(self, request: AclCreate, *, expected: AclPreview | None = None) -> AclMutationResult:
+        """Explicitly create and verify saved rules; never retry or clean up automatically."""
+        return await _AclOperations(self._api, self._site_id).create(request, expected=expected)
+
+    async def preview_acl_update(self, identity: AclIdentity, request: AclUpdate) -> AclPreview:
+        """Inspect a preservation-aware edit without settings writes."""
+        return await _AclOperations(self._api, self._site_id).preview_update(identity, request)
+
+    async def update_acl(self, identity: AclIdentity, request: AclUpdate, *, expected: AclPreview | None = None) -> AclMutationResult:
+        """Edit only the bound rule and verify its saved conditions/assignments."""
+        return await _AclOperations(self._api, self._site_id).update(identity, request, expected=expected)
+
+    async def preview_acl_delete(self, identity: AclIdentity) -> AclPreview:
+        """Inspect deletion without cascading or settings writes."""
+        return await _AclOperations(self._api, self._site_id).preview_delete(identity)
+
+    async def delete_acl(self, identity: AclIdentity, *, expected: AclPreview | None = None) -> None:
+        """Delete the bound rule and verify absence plus surviving contents/order."""
+        await _AclOperations(self._api, self._site_id).delete(identity, expected=expected)
+
+    async def preview_acl_move(self, identity: AclIdentity, anchor: AclIdentity, *, before: bool) -> AclPreview:
+        """Inspect immediate relative placement across the complete family chain."""
+        return await _AclOperations(self._api, self._site_id).preview_move(identity, anchor, before=before)
+
+    async def move_acl(self, identity: AclIdentity, anchor: AclIdentity, *, before: bool,
+                       expected: AclPreview | None = None) -> AclMutationResult:
+        """Move within existing priority slots and verify all affected identities."""
+        return await _AclOperations(self._api, self._site_id).move(identity, anchor, before=before, expected=expected)
+
+    async def get_acl_snapshot(self, family: AclFamily) -> AclSnapshot:
+        """Get a complete, detached ACL family inventory and its capabilities."""
+        return await _AclOperations(self._api, self._site_id).snapshot(family)
+
+    async def get_acl_references(self, family: AclFamily) -> AclReferences:
+        """Get kind/site-qualified match and binding references for this family."""
+        return await _AclOperations(self._api, self._site_id).references(family)
+
+    async def get_gateway_acls(self) -> list[GatewayAcl]:
+        """Get all gateway ACL rules, retaining unknown readable fields."""
+        snapshot = await self.get_acl_snapshot(AclFamily.GATEWAY)
+        return [GatewayAcl(rule.raw_data) for rule in snapshot.rules]
+
+    async def get_switch_acls(self) -> list[SwitchAcl]:
+        """Get all switch ACL rules, including disabled rules and saved bindings."""
+        snapshot = await self.get_acl_snapshot(AclFamily.SWITCH)
+        return [SwitchAcl(rule.raw_data) for rule in snapshot.rules]
+
+    async def get_eap_acls(self) -> list[EapAcl]:
+        """Get all access-point ACL rules."""
+        snapshot = await self.get_acl_snapshot(AclFamily.EAP)
+        return [EapAcl(rule.raw_data) for rule in snapshot.rules]
 
     async def block_client(self, mac_or_client: str | OmadaNetworkClient) -> None:
         """Block the specified client from the network."""
@@ -260,6 +353,13 @@ class OmadaSiteClient:
         """Get a single device by mac."""
         # So wasteful
         return next(d for d in await self.get_devices() if d.mac == mac)
+
+    async def get_topology(self) -> OmadaTopology:
+        """Get the site's physical network topology tree, rooted at its gateway(s)."""
+
+        result = await self._api.request("get", self._api.format_url("topology", self._site_id))
+
+        return OmadaTopology(result)
 
     async def get_switches(self) -> list[OmadaSwitch]:
         """Get the list of switches on the site."""
@@ -428,6 +528,83 @@ class OmadaSiteClient:
         updated_ap = OmadaAccessPoint(result)
         # The caller probably only cares about the updated port status
         return next(p for p in updated_ap.lan_port_settings if p.port_name == port_name)
+
+    async def get_access_point_channels(self, mac_or_device: str | OmadaDevice) -> list[OmadaApRadioChannels]:
+        """Get the channels available to each radio of an access point.
+
+        The available channels depend on the hardware and on the regulatory
+        region, so they have to be read from the device.
+        """
+        mac = mac_or_device.mac if isinstance(mac_or_device, OmadaDevice) else mac_or_device
+        result = await self._api.request("get", self._api.format_url(f"eaps/{mac}/channelInfo", self._site_id))
+        return [OmadaApRadioChannels(r) for r in result.get("data", [])]
+
+    async def set_access_point_radio_settings(
+        self,
+        mac_or_device: str | OmadaDevice,
+        band: RadioId,
+        settings: AccessPointRadioSettings,
+    ) -> OmadaAccessPointRadioSettings:
+        """Update the settings of one radio on an access point.
+
+        Note that the access point takes a little while to apply the change, and
+        a DFS channel only comes into use once its radar check has completed, so
+        the radio status will not reflect the new settings immediately.
+        """
+        access_point = await self.get_access_point(mac_or_device)
+        existing = access_point.radio_settings(band)
+        if existing is None:
+            raise InvalidDevice(f"Access point {access_point.mac} has no {band.name} radio")
+
+        # The controller replaces the whole radio settings object, so start from
+        # the current values and apply only what the caller asked to change.
+        radio_payload = dict(existing.raw_data)
+
+        if settings.radio_enabled is not None:
+            radio_payload["radioEnable"] = settings.radio_enabled
+        if settings.channel_width is not None:
+            # The controller expects the channel width as a string
+            radio_payload["channelWidth"] = str(settings.channel_width.value)
+        if settings.tx_power is not None:
+            radio_payload["txPower"] = settings.tx_power
+        if settings.channel is not None:
+            if settings.channel == 0:
+                # Automatic channel selection. The frequency has to be cleared too.
+                radio_payload["channel"] = 0
+                radio_payload["freq"] = 0
+            else:
+                channel = await self._find_access_point_channel(access_point, band, settings.channel)
+                radio_payload["channel"] = channel.index
+                radio_payload["freq"] = channel.frequency
+
+        payload = {"channelLimitType": 0, band.settings_key: radio_payload}
+
+        await self._api.request(
+            "put",
+            self._api.format_url(f"eaps/{access_point.mac}/config/radios", self._site_id),
+            json=payload,
+        )
+
+        # The update response doesn't include the new settings, so read them back
+        updated_ap = await self.get_access_point(access_point.mac)
+        updated = updated_ap.radio_settings(band)
+        if updated is None:
+            raise InvalidDevice(f"Access point {access_point.mac} no longer reports a {band.name} radio")
+        return updated
+
+    async def _find_access_point_channel(self, access_point: OmadaAccessPoint, band: RadioId, channel: int) -> OmadaApChannel:
+        """Map an 802.11 channel number to the channel the controller expects."""
+        radios = await self.get_access_point_channels(access_point)
+        if band.value >= len(radios):
+            raise InvalidDevice(f"Access point {access_point.mac} has no channel list for its {band.name} radio")
+
+        available = radios[band.value].channels
+        for candidate in available:
+            if candidate.channel == channel:
+                return candidate
+
+        supported = ", ".join(str(c.channel) for c in available)
+        raise InvalidDevice(f"Channel {channel} is not available on the {band.name} radio of {access_point.mac}. Available: {supported}")
 
     def _build_base_port_payload(
         self,
@@ -745,6 +922,11 @@ class OmadaSiteClient:
 
         return True
 
+    @property
+    def wireguard(self) -> WireGuardClient:
+        """Manage the site's WireGuard interfaces, peers and tunnel status."""
+        return WireGuardClient(self._api, self._site_id)
+
     async def get_vpn_policies(self) -> list[OmadaVpnPolicy]:
         """Get all VPN policies (server / client / site-to-site) for the site."""
         policies: list[OmadaVpnPolicy] = []
@@ -763,3 +945,351 @@ class OmadaSiteClient:
         """Enable or disable a VPN policy by id. Works for every VPN type."""
         url = self._api.format_openapi_url(f"vpn/{policy_id}/status", version="v1", site=self._site_id)
         await self._api.request("patch", url, json={"status": enabled})
+
+    async def _dhcp_url(self) -> str:
+        """Return the DHCP API URL for the current controller version."""
+        return self._api.format_openapi_url("setting/service/dhcp", site=self._site_id)
+
+    async def get_lan_networks(self) -> list[LanNetwork]:
+        """Get all LAN networks for this site."""
+        url = self._api.format_url("setting/lan/networks", self._site_id)
+        return [LanNetwork(data) async for data in self._api.iterate_pages(url)]
+
+    async def preview_vlan_create(self, settings: VlanCreate) -> dict:
+        """Validate a VLAN-only create and return its payload without writing."""
+        payload = settings.payload()
+        validate_vlan_conflicts(payload, await self.get_lan_networks())
+        return payload
+
+    async def preview_vlan_update(
+        self, target: str, settings: VlanUpdate, *, by_id: bool = False
+    ) -> tuple[LanNetwork, dict]:
+        """Resolve a unique target (strict ID when by_id=True) without writing."""
+        networks = await self.get_lan_networks()
+        network = resolve_vlan_target(target, networks, by_id=by_id)
+        payload = settings.payload(network)
+        validate_vlan_conflicts(payload, networks, exclude_id=network.id)
+        return network, payload
+
+    async def preview_vlan_delete(self, target: str, *, by_id: bool = False) -> LanNetwork:
+        """Validate a VLAN-only deletion; by_id=True never falls back to names."""
+        network = resolve_vlan_target(target, await self.get_lan_networks(), by_id=by_id)
+        validate_vlan_target(network)
+        return network
+
+    @staticmethod
+    def _vlan_payload_matches(actual: object, expected: dict) -> bool:
+        """Compare writable fields, allowing absent null-valued guard fields."""
+        if not isinstance(actual, dict):
+            return False
+        for key, value in expected.items():
+            if key == "vlans":
+                try:
+                    key, value = "vlan", int(value)
+                except (TypeError, ValueError):
+                    return False
+            current = actual.get(key)
+            if isinstance(value, dict):
+                if (
+                    not isinstance(current, dict)
+                    or any(current[k] is not None for k in current.keys() - value.keys())
+                    or not OmadaSiteClient._vlan_payload_matches(current, value)
+                ):
+                    return False
+            elif current != value:
+                return False
+        return True
+
+    async def _write_vlan(self, operation: str, method: str, url: str, payload: dict | None = None) -> None:
+        """Send one write, retaining recovery guidance if its outcome is unknown."""
+        try:
+            if payload is None:
+                await self._api.request(method, url)
+            else:
+                await self._api.request(method, url, json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                f"VLAN {operation} response lost; write may have succeeded; "
+                "inspect controller state before retrying"
+            ) from error
+
+    async def _get_vlan_readback(self, operation: str) -> list[LanNetwork]:
+        """Read after acknowledgement, retaining ambiguous-success recovery guidance."""
+        try:
+            return await self.get_lan_networks()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                f"VLAN {operation} read-back failed; write may have succeeded; "
+                "inspect controller state before retrying"
+            ) from error
+
+    def _verify_vlan_readback(
+        self, matches: list[LanNetwork], payload: dict, operation: str, networks: list[LanNetwork]
+    ) -> LanNetwork:
+        if len(matches) != 1 or not self._vlan_payload_matches(matches[0].raw_data, payload):
+            raise OmadaClientException(f"VLAN {operation} read-back failed; inspect controller state before retrying")
+        try:
+            validate_vlan_target(matches[0])
+            resolve_vlan_target(matches[0].id, networks, by_id=True)
+        except ValueError as error:
+            raise OmadaClientException(f"VLAN {operation} read-back metadata failed validation; inspect controller state") from error
+        return matches[0]
+
+    async def create_vlan(self, settings: VlanCreate) -> LanNetwork:
+        """Create one VLAN-only network and verify it; no routing/DHCP changes."""
+        payload = await self.preview_vlan_create(settings)
+        await self._write_vlan("create", "post", self._api.format_url("setting/lan/vlans", self._site_id), payload)
+        networks = await self._get_vlan_readback("create")
+        matches = [n for n in networks if n.raw_data.get("name") == settings.name and n.vlan_id == settings.vlan_id]
+        return self._verify_vlan_readback(matches, payload, "create", networks)
+
+    async def update_vlan(self, target: str, settings: VlanUpdate, *, by_id: bool = False) -> LanNetwork:
+        """Update a VLAN-only network; use by_id=True for an already-resolved ID."""
+        network, payload = await self.preview_vlan_update(target, settings, by_id=by_id)
+        if payload["name"] == network.name and payload["vlan"] == network.vlan_id:
+            return network
+        await self._write_vlan("update", "patch", self._api.format_url(f"setting/lan/networks/{network.id}", self._site_id), payload)
+        networks = await self._get_vlan_readback("update")
+        matches = [n for n in networks if n.raw_data.get("id") == network.id]
+        return self._verify_vlan_readback(matches, payload, "update", networks)
+
+    async def delete_vlan(self, target: str, *, by_id: bool = False) -> None:
+        """Delete and verify absence; use by_id=True for an already-resolved ID."""
+        network = await self.preview_vlan_delete(target, by_id=by_id)
+        await self._write_vlan("delete", "delete", self._api.format_url(f"setting/lan/networks/{network.id}", self._site_id))
+        if any(
+            not isinstance(n.raw_data.get("id"), str) or not n.id or n.id == network.id
+            for n in await self._get_vlan_readback("delete")
+        ):
+            raise OmadaClientException("VLAN delete read-back failed; inspect controller state before retrying")
+
+    async def get_dhcp_reservations(self) -> list[DhcpReservation]:
+        """Get all DHCP reservations for this site."""
+        url = await self._dhcp_url()
+        if (await self._api.get_controller_version()) >= AwesomeVersion("6.2.0.0"):
+            return [DhcpReservation(d) async for d in self._api.iterate_pages_openapi_get(url)]
+        return [DhcpReservation(d) async for d in self._api.iterate_pages(url)]
+
+    async def create_dhcp_reservation(
+        self,
+        mac: str,
+        ip: str,
+        net_id: str,
+        description: str | None = None,
+    ) -> DhcpReservation:
+        """Create a new DHCP reservation. net_id is the LAN Network ID."""
+        body: dict[str, object] = {
+            "mac": mac,
+            "ip": ip,
+            "netId": net_id,
+            "status": True,
+        }
+        if description:
+            body["description"] = description
+        result = await self._api.request(
+            "post",
+            await self._dhcp_url(),
+            json=body,
+        )
+        return DhcpReservation(result)
+
+    async def update_dhcp_reservation(
+        self,
+        mac: str,
+        ip: str | None = None,
+        description: str | None = None,
+        enabled: bool | None = None,
+    ) -> DhcpReservation:
+        """Update an existing DHCP reservation identified by MAC."""
+        body: dict[str, object] = {}
+        if ip is not None:
+            body["ip"] = ip
+        if description is not None:
+            body["description"] = description
+        if enabled is not None:
+            body["status"] = enabled
+        result = await self._api.request(
+            "patch",
+            (await self._dhcp_url()) + "/" + mac.lower(),
+            json=body,
+        )
+        return DhcpReservation(result)
+
+    async def delete_dhcp_reservation(self, mac: str) -> None:
+        """Delete an existing DHCP reservation identified by MAC."""
+        await self._api.request(
+            "delete",
+            (await self._dhcp_url()) + "/" + mac.lower(),
+        )
+
+    @property
+    def group_context(self) -> GroupContext:
+        """Resolved scope without URL userinfo, paths, query strings or fragments."""
+        return GroupContext(_safe_controller_endpoint(self._api._url), self._api._controller_id, self._site_id)
+
+    def _with_group_context(self, preview: GroupPreview) -> GroupPreview:
+        return replace(preview, context=self.group_context)
+
+    @staticmethod
+    def _check_group_page(result, rows) -> None:
+        if "totalRows" in result and (type(result["totalRows"]) is not int or result["totalRows"] != len(rows)):
+            raise ValueError("Incomplete group inventory")
+        if "currentPage" in result and (type(result["currentPage"]) is not int or result["currentPage"] != 1):
+            raise ValueError("Incomplete group inventory: not the first page")
+        if "currentSize" in result and (type(result["currentSize"]) is not int or result["currentSize"] < max(1, len(rows))):
+            raise ValueError("Malformed or contradictory group page size")
+        if "hasMore" in result and result["hasMore"] is not False:
+            raise ValueError("Incomplete group inventory")
+
+    async def get_groups(self) -> list[GroupProfile]:
+        """Read all group kinds from the internal site API."""
+        url = self._api.format_url("setting/profiles/groups", self._site_id)
+        result = await self._api.request("get", url)
+        if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+            raise TypeError("Malformed group inventory")
+        rows = result["data"]
+        if any(not isinstance(row, dict) for row in rows):
+            raise ValueError("Malformed group inventory rows")
+        self._check_group_page(result, rows)
+        if any(type(row.get("type")) is int and row["type"] in (0, 1, 2)
+               and row.get("site") not in (None, self._site_id) for row in rows):
+            raise ValueError("Group inventory contains a foreign site")
+        return [GroupProfile(deepcopy(row)) for row in rows]
+
+    async def preview_group_create(self, request: GroupCreate) -> GroupPreview:
+        """Validate a create without changing group settings."""
+        build_group_create(request, [])
+        return self._with_group_context(build_group_create(request, await self.get_groups()))
+
+    async def preview_group_update(self, identity: GroupIdentity, request: GroupUpdate) -> GroupPreview:
+        """Inspect an update with a detached current preimage."""
+        return self._with_group_context(build_group_update(identity, request, await self.get_groups()))
+
+    async def preview_group_delete(self, identity: GroupIdentity) -> GroupPreview:
+        """Inspect deletion without detaching any consumers."""
+        return self._with_group_context(build_group_delete(identity, await self.get_groups()))
+
+    async def create_group(self, request: GroupCreate) -> GroupProfile:
+        """Create once at this layer and identify a unique verified new group."""
+        build_group_create(request, [])
+        inventory = await self.get_groups()
+        preview = build_group_create(request, inventory)
+        result = await self._apply_group(preview, inventory)
+        assert result is not None
+        return result
+
+    async def update_group(
+        self, identity: GroupIdentity, request: GroupUpdate, *, expected_data: Mapping[str, Any] | None = None,
+    ) -> GroupProfile:
+        """Update a stable identity, optionally guarding this invocation's preview."""
+        expected = deepcopy(dict(expected_data)) if expected_data is not None else None
+        inventory = await self.get_groups()
+        self._check_group_preimage(identity, inventory, expected)
+        preview = build_group_update(identity, request, inventory)
+        if preview.no_op:
+            return selected_group(identity, inventory)
+        result = await self._apply_group(preview, inventory)
+        assert result is not None
+        return result
+
+    async def delete_group(
+        self, identity: GroupIdentity, *, expected_data: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Delete a stable identity, then verify absence."""
+        expected = deepcopy(dict(expected_data)) if expected_data is not None else None
+        inventory = await self.get_groups()
+        self._check_group_preimage(identity, inventory, expected)
+        preview = build_group_delete(identity, inventory)
+        await self._apply_group(preview, inventory)
+
+    @staticmethod
+    def _check_group_preimage(identity, inventory, expected) -> None:
+        current = selected_group(identity, inventory)
+        if expected is not None and current.raw_data != expected:
+            raise ValueError("Group changed since this invocation's preview; inspect the current state")
+
+    @staticmethod
+    def _group_failure(preview: GroupPreview, observation: _RequestObservation, phase: str) -> GroupWriteUncertain:
+        return GroupWriteUncertain(
+            preview.operation, preview.identity, context=preview.context,
+            attempts=tuple(observation._attempts), phase=phase,
+        )
+
+    @staticmethod
+    def _group_cancellation(error: asyncio.CancelledError, preview: GroupPreview, observation: _RequestObservation, phase: str) -> None:
+        recovery = OmadaSiteClient._group_failure(preview, observation, phase)
+        for name in ("operation", "identity", "context", "attempts", "phase", "acknowledged"):
+            setattr(error, f"group_{name}", getattr(recovery, name))
+        if observation.has_unresolved_attempt or observation.acknowledged:
+            setattr(error, "group_recovery", recovery)  # noqa: B010 - preserve the original standard CancelledError type
+            error.add_note(str(recovery))
+
+    async def _apply_group(self, preview: GroupPreview, inventory: list[GroupProfile]) -> GroupProfile | None:
+        operation = preview.operation
+        methods = {"create": "post", "update": "patch", "delete": "delete"}
+        if operation not in methods or (operation != "create" and preview.identity is None):
+            raise ValueError("Unsupported group operation or missing bound identity")
+        preview = self._with_group_context(preview)
+        path = "setting/profiles/groups"
+        if preview.identity is not None:
+            path += f"/{int(preview.identity.group_type)}/{preview.identity.id}"
+        url = self._api.format_url(path, self._site_id)
+        observation = _RequestObservation()
+        try:
+            kwargs: dict[str, Any] = {"observation": observation}
+            if operation != "delete":
+                kwargs["json"] = deepcopy(preview.after)
+            await self._api.request(methods[operation], url, **kwargs)
+        except asyncio.CancelledError as error:
+            self._group_cancellation(error, preview, observation, "request")
+            raise
+        except Exception as error:  # Phase, not exception class, determines write uncertainty.
+            if observation.has_unresolved_attempt or observation.acknowledged:
+                raise self._group_failure(preview, observation, "request") from error
+            raise
+        try:
+            current = await self.get_groups()
+            validate_inventory(current)
+            return self._verify_group(preview, inventory, current)
+        except asyncio.CancelledError as error:
+            self._group_cancellation(error, preview, observation, "read-back")
+            raise
+        except Exception as error:  # Every post-ack read-back failure needs recovery guidance.
+            raise self._group_failure(preview, observation, "read-back") from error
+
+    @staticmethod
+    def _verify_group(preview: GroupPreview, previous: list[GroupProfile], current: list[GroupProfile]) -> GroupProfile | None:
+        identity = preview.identity
+        if preview.operation == "delete":
+            assert identity is not None
+            if any((p.group_type, p.id) == (identity.group_type, identity.id) for p in current):
+                raise ValueError("Deleted group is still present")
+            return None
+        expected = deepcopy(preview.after)
+        assert expected is not None
+        if preview.operation == "create":
+            old_ids = {(p.group_type, p.id) for p in previous}
+            matches = [p for p in current if p.name == expected["name"] and p.group_type == expected["type"]]
+            if len(matches) != 1 or (matches[0].group_type, matches[0].id) in old_ids:
+                raise ValueError("Created group has no unique new identity")
+            profile = matches[0]
+            expected["id"] = profile.id
+        else:
+            assert identity is not None
+            profile = selected_group(identity, current)
+        actual = group_payload(profile)
+        member_fields = ("ipList", "portList", "macAddressList")
+        size = sum(len(expected.get(key) or []) for key in member_fields)
+        before = preview.before or {}
+        previous_size = sum(len(before.get(key) or []) for key in member_fields)
+        generated_count = (preview.operation == "create" and expected["count"] is None) or (
+            preview.operation == "update" and size != previous_size and before.get("count") == previous_size
+        )
+        # A populated count may follow member cardinality; other metadata drift still fails.
+        if generated_count and actual["count"] == size:
+            expected["count"] = actual["count"]
+        before_macs = {canonical_mac(row["macAddress"]) for row in (preview.before or {}).get("macAddressList") or []}
+        new_macs = {canonical_mac(row["macAddress"]) for row in expected.get("macAddressList") or []} - before_macs
+        if not same_group_content(expected, actual, new_macs=new_macs):
+            raise ValueError("Group read-back does not match requested and preserved state")
+        return profile
