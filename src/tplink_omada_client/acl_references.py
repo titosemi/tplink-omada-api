@@ -1,5 +1,7 @@
 """Explicit read-only adapters for the controller's ACL reference collections."""
 
+from awesomeversion import AwesomeVersion
+
 from .acl_countries import COUNTRIES
 from .acl_models import AclContext, AclFamily, AclReference, AclReferences, ReferenceKind, _encode
 
@@ -107,9 +109,8 @@ async def _site_category(api, site_id: str) -> str:
     return matches[0]["category"]
 
 
-async def _gateway_licensing(api, site_id: str) -> dict:
+async def _gateway_licensing(api, site_id: str, info: dict) -> dict:
     """Mirror the source license service, using the selected site rather than UI state."""
-    info = (await api.get_controller_info()).raw_data
     category = info.get("omadacCategory")
     if category not in {"advanced", "pro", "lite"}:
         category = None
@@ -147,10 +148,15 @@ async def _gateway_refs(api, site_id: str, context):
         raise TypeError("Malformed gateway reference capability response")
     if "ipPortGroup" in capacity and type(capacity["ipPortGroup"]) is not bool:
         raise ValueError("Unrecognised gateway port-group capability")
+    info = (await api.get_controller_info()).raw_data
+    controller_version = AwesomeVersion(info.get("controllerVer") or "0")
     metadata = {"gateway_mode": mode["data"]["mode"], "gateway_available": response["enable"],
                 "ip_port_group": capacity.get("ipPortGroup") is not False,
+                "lan_to_lan_ip_port_group": (
+                    capacity.get("ipPortGroup") is True and controller_version >= AwesomeVersion("6.1.0")
+                ),
                 "remote_log_enabled": await _gateway_remote_log(api, site_id),
-                **await _gateway_licensing(api, site_id)}
+                **await _gateway_licensing(api, site_id, info)}
     entries.extend(AclReference.from_data(context, ReferenceKind.COUNTRY, name, {"name": name, "code": code})
                    for name, code in COUNTRIES)
     return entries, metadata

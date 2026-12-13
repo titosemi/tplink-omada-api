@@ -150,14 +150,16 @@ def _selector_refs(selector: AclSelector, references: AclReferences):
 
 def _gateway_selectors(direction: GatewayDirection, capabilities: dict, references: AclReferences):
     if direction.lan_to_lan:
-        source, destination = {0, 11}, {0, 11}
+        source, destination = {0, 2, 11}, {0, 2, 11}
+        port_group_capability = "lan_to_lan_ip_port_group"
     else:
         source = {0, 1, 2, 6, 7, 8, 9, 11, 12, 13, 14, 15}
         destination = {1, 2, 6, 7, 8, 9, 12, 13, 14, 15}
+        port_group_capability = "ip_port_group"
     incoming = bool(direction.wan_in_ids or direction.vpn_in_ids)
     if capabilities.get("supportWireless") is True and not incoming:
         source.add(4)
-    if references.metadata.get("ip_port_group") is not True:
+    if references.metadata.get(port_group_capability) is not True:
         source.discard(2)
         destination.discard(2)
     if capabilities.get("supportOsgMgtPage") is True and not direction.lan_to_wan:
@@ -531,12 +533,29 @@ def _switch_dto_placeholders(configuration: dict) -> None:
     configuration.pop("syslog", None)
 
 
+def _acl_allocation_metadata(configuration: dict) -> None:
+    """Remove only the observed hardware allocation and inert response fields."""
+    entry_id = configuration.get("entryId")
+    if type(entry_id) is int and entry_id >= 0:
+        configuration.pop("entryId")
+    if configuration.get("existSyslog") is False:
+        configuration.pop("existSyslog")
+    if configuration.get("customAclDevices") == []:
+        configuration.pop("customAclDevices")
+
+
 def comparable_acl_configuration(data: dict, family: AclFamily) -> dict:
     """Known UI/DTO normalization only; unknown fields remain for write-profile rejection."""
     configuration = {key: value for key, value in data.items() if key not in _RULE_METADATA}
-    if family is AclFamily.SWITCH:
+    if family is AclFamily.GATEWAY:
+        _acl_allocation_metadata(configuration)
+        if configuration.get("customAclPorts") == []:
+            configuration.pop("customAclPorts")
+    elif family is AclFamily.SWITCH:
         _switch_dto_placeholders(configuration)
         binding = observed_switch_binding(configuration)
+        if binding.mode == 2:
+            _acl_allocation_metadata(configuration)
         ether_type = _observed_ether_type(configuration)
         if not _boolean(ether_type.enabled):
             configuration["etherType"] = {"enable": False}

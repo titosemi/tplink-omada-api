@@ -72,7 +72,13 @@ def test_reference_namespaces_and_group_kinds_never_alias():
     assert api.calls[2][2] == {"type": 1}
 
 
-def test_gateway_references_use_exact_wan_ids_country_values_and_active_dialect():
+@pytest.mark.parametrize(("version", "capacity", "lan_groups"), [
+    ("5.15.24", {"ipPortGroup": True}, False),
+    ("6.1.0", {"ipPortGroup": True}, True),
+    ("6.3.0.111", {"ipPortGroup": False}, False),
+    ("6.3.0.111", {}, False),
+])
+def test_gateway_references_use_exact_wan_ids_country_values_and_active_dialect(version, capacity, lan_groups):
     from tplink_omada_client.acl_models import AclFamily, ReferenceKind
 
     api = GatewayReferenceApi([
@@ -80,9 +86,10 @@ def test_gateway_references_use_exact_wan_ids_country_values_and_active_dialect(
         {"enable": True, "wanPorts": [{"portUuid": "shared", "portName": "synthetic WAN"}]},
         [{"id": "shared", "name": "synthetic VPN"}],
         {"data": {"mode": 0, "supportCustomAcl": False}},
-        {"ipPortGroup": True},
+        capacity,
         {"privilege": {"sites": [{"key": "site-id", "category": "advanced"}]}},
     ])
+    api.controller_info = {"omadacCategory": "advanced", "type": 1, "controllerVer": version}
     refs = asyncio.run(OmadaSiteClient("site-id", cast(OmadaApiConnection, api)).get_acl_references(AclFamily.GATEWAY))
     assert refs.find(ReferenceKind.WAN, "shared").data["portUuid"] == "shared"
     assert refs.find(ReferenceKind.VPN, "shared").data["id"] == "shared"
@@ -90,7 +97,8 @@ def test_gateway_references_use_exact_wan_ids_country_values_and_active_dialect(
     with pytest.raises(ValueError):
         refs.find(ReferenceKind.COUNTRY, "AD")
     assert refs.metadata["gateway_mode"] == 0
-    assert refs.metadata["ip_port_group"] is True
+    assert refs.metadata["ip_port_group"] is (capacity.get("ipPortGroup") is not False)
+    assert refs.metadata["lan_to_lan_ip_port_group"] is lan_groups
     assert refs.metadata["site_category"] == "advanced"
     assert api.calls[0][2] is None
     assert api.calls[2][2] == {"type": 2}

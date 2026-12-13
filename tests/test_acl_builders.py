@@ -457,6 +457,44 @@ def test_switch_edit_preserves_binding_schedule_and_nested_ethertype_when_disabl
     assert "biDirectional" not in expected
 
 
+def test_switch_vlan_edit_preserves_policy_with_legacy_readback_fields():
+    from tplink_omada_client.acl_models import AclIdentity, SwitchAclUpdate
+    from tplink_omada_client.acls import build_acl_update
+
+    legacy = switch_row(bindingType=2, networkId="network-a", customAclPorts=[],
+                        sourceType=0, sourceIds=["network-a"], destinationType=0,
+                        destinationIds=["network-b", "bridge-a_20"], etherType={"enable": False},
+                        entryId=1874545144, customAclDevices=[], existSyslog=False)
+    identity = AclIdentity(AclFamily.SWITCH, "switch-a")
+    request = SwitchAclUpdate(destination=match(0, "network-b"))
+
+    preview = build_acl_update(identity, request, snapshot(1, [legacy]), references(1))
+    payload = required_payload(preview.after)
+    assert payload["destinationIds"] == ["network-b"]
+    assert payload["bindingType"] == 2 and payload["networkId"] == "network-a"
+    assert payload["sourceIds"] == ["network-a"]
+    assert {"entryId", "customAclDevices", "existSyslog"}.isdisjoint(payload)
+    assert preview.before == legacy
+    repeat = build_acl_update(identity, request, snapshot(1, [{**legacy, "destinationIds": ["network-b"]}]),
+                              references(1))
+    assert repeat.no_op
+
+
+@pytest.mark.parametrize("extra", [
+    {"entryId": True},
+    {"existSyslog": True},
+    {"customAclDevices": ["assumed-device"]},
+])
+def test_unrecognised_legacy_switch_fields_still_reject_updates(extra):
+    from tplink_omada_client.acl_models import AclIdentity, SwitchAclUpdate
+    from tplink_omada_client.acls import build_acl_update
+
+    observed = switch_row(bindingType=2, networkId="network-a", customAclPorts=[], **extra)
+    with pytest.raises(ValueError, match="Unrecognised ACL fields"):
+        build_acl_update(AclIdentity(AclFamily.SWITCH, "switch-a"), SwitchAclUpdate(enabled=False),
+                         snapshot(1, [observed]), references(1))
+
+
 def test_switch_edit_never_changes_attachment_mode():
     from tplink_omada_client.acl_models import AclIdentity, SwitchAclUpdate, VlanBinding
     from tplink_omada_client.acls import build_acl_update
@@ -504,6 +542,25 @@ def test_gateway_edit_preserves_all_supported_nested_conditions():
     assert preview.after == expected
     assert preview.before == original
     assert preview.handoffs[0].payload == expected
+
+
+@pytest.mark.parametrize("ports", [[], [{"mac": "unknown-device"}]])
+def test_gateway_edit_accepts_only_inert_attachment_placeholders(ports):
+    from tplink_omada_client.acl_models import AclIdentity, GatewayAclUpdate
+    from tplink_omada_client.acls import build_acl_update
+
+    observed = gateway_row(entryId=210858290, existSyslog=False, customAclDevices=[], customAclPorts=ports)
+    identity = AclIdentity(AclFamily.GATEWAY, "gateway-a")
+    request = GatewayAclUpdate(name="renamed")
+    if ports:
+        with pytest.raises(ValueError, match="Unrecognised ACL fields"):
+            build_acl_update(identity, request, snapshot(0, [observed]), references(0))
+    else:
+        preview = build_acl_update(identity, request, snapshot(0, [observed]), references(0))
+        assert preview.before == observed
+        assert {"entryId", "customAclDevices", "customAclPorts", "existSyslog"}.isdisjoint(
+            required_payload(preview.after)
+        )
 
 
 def test_gateway_explicit_auto_and_schedule_clear_do_not_preserve_manual_conditions():
@@ -574,6 +631,30 @@ def test_gateway_lan_to_lan_does_not_accept_overlapping_positive_networks():
                                GatewayDirection(lan_to_lan=True))
     with pytest.raises(ValueError, match="[Nn]etwork"):
         build_acl_create(request, snapshot(0), references(0))
+
+
+@pytest.mark.parametrize("as_source", [False, True])
+def test_lan_to_lan_ip_port_group_requires_the_new_gateway_capability(as_source):
+    from dataclasses import replace
+
+    from tplink_omada_client.acl_models import AclPolicy, GatewayAclCreate, GatewayDirection
+    from tplink_omada_client.acls import build_acl_create
+
+    source, destination = match(0, "network-a"), match(2, "port-a")
+    if as_source:
+        source, destination = destination, source
+    request = GatewayAclCreate("synthetic", AclPolicy.PERMIT, (6,), source, destination,
+                               GatewayDirection(lan_to_lan=True))
+    refs = references(0)
+    with pytest.raises(ValueError, match="ACL selector is not supported"):
+        build_acl_create(request, snapshot(0), refs)
+
+    refs = replace(refs, _metadata_json=_encode({**refs.metadata, "lan_to_lan_ip_port_group": True}))
+    preview = build_acl_create(request, snapshot(0), refs)
+    payload = required_payload(preview.after)
+    assert payload["sourceType"] == source.kind and payload["sourceIds"] == list(source.ids)
+    assert payload["destinationType"] == destination.kind and payload["destinationIds"] == list(destination.ids)
+    assert payload["direction"]["lanToLan"] is True
 
 
 def test_gateway_port_group_capability_is_checked_even_when_the_reference_exists():
