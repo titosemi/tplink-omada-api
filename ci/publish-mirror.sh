@@ -5,6 +5,10 @@ umask 077
 : "${GITHUB_MIRROR_KEY:?}"
 : "${GITHUB_MIRROR_KNOWN_HOSTS:?}"
 test "$(git rev-parse HEAD)" = "$CI_COMMIT_SHA"
+if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
+    echo "GitHub mirroring requires the complete commit history." >&2
+    exit 1
+fi
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 printf '%s\n' "$GITHUB_MIRROR_KEY" > "$scratch/identity"
