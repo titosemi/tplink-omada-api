@@ -1,0 +1,17 @@
+when:
+  - event: push
+    branch: master
+depends_on: [checks]
+
+steps:
+  - name: publish-github-mirror
+    image: python:3.13-slim-bookworm
+    environment:
+      GITHUB_MIRROR_KEY:
+        from_secret: omada_github_mirror_key
+      GITHUB_MIRROR_KNOWN_HOSTS:
+        from_secret: omada_github_known_hosts
+    commands:
+      - apt-get update -qq
+      - apt-get install -y --no-install-recommends git openssh-client
+      - sh ci/publish-mirror.sh
