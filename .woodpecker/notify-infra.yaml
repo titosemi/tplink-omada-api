@@ -1,0 +1,15 @@
+when:
+  - event: push
+    branch: master
+depends_on: [checks]
+
+steps:
+  - name: propose-validated-sdk
+    image: python:3.13-slim-bookworm
+    environment:
+      INFRA_GITEA_TOKEN:
+        from_secret: omada_notify_infra_token
+      INFRA_GITEA_REPOSITORY:
+        from_secret: omada_notify_infra_repository
+    commands:
+      - python ci/notify-infra.py
