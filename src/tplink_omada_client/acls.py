@@ -554,7 +554,7 @@ def comparable_acl_configuration(data: dict, family: AclFamily) -> dict:
     elif family is AclFamily.SWITCH:
         _switch_dto_placeholders(configuration)
         binding = observed_switch_binding(configuration)
-        if binding.mode == 2:
+        if binding.mode in {0, 2}:
             _acl_allocation_metadata(configuration)
         ether_type = _observed_ether_type(configuration)
         if not _boolean(ether_type.enabled):
