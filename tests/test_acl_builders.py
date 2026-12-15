@@ -755,3 +755,18 @@ def test_gateway_rename_round_trips_capability_omitted_fields(support_vpn, acl_d
     assert edited == dict(created, name='renamed')
     noop = build_acl_update(AclIdentity(AclFamily.GATEWAY, 'legacy-rule'), GatewayAclUpdate(), state, refs)
     assert noop.no_op
+
+
+def test_switch_all_ports_delete_accepts_only_inert_allocation_fields():
+    from tplink_omada_client.acl_models import AclIdentity
+    from tplink_omada_client.acls import build_acl_delete
+
+    identity = AclIdentity(AclFamily.SWITCH, "switch-a")
+    observed = switch_row(bindingType=0, entryId=1784572386, customAclDevices=[], existSyslog=False)
+    preview = build_acl_delete(identity, snapshot(1, [observed]), references(1))
+    assert preview.before == observed
+    assert [(handoff.method, handoff.endpoint) for handoff in preview.handoffs] == [
+        ("delete", "setting/firewall/acls/switch-a")
+    ]
+    with pytest.raises(ValueError, match="Unrecognised ACL fields"):
+        build_acl_delete(identity, snapshot(1, [{**observed, "customAclDevices": ["other"]}]), references(1))
